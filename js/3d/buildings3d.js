@@ -530,13 +530,14 @@ ${lodFadeBlock}
                 highp vec3 finalCol = albedo * lighting;
 
                 if (uUsePrReflections == 1 && uPassMode != 2) {
+                    // Buildings/concrete/brick/roofs are predominantly matte: keep subtle grazing highlight only (no waxy sheen!)
                     highp vec3 V = normalize(uCameraPos - vWorldPos);
                     highp vec3 H = normalize(sunDir + V);
                     highp float luma = dot(albedo, vec3(0.299, 0.587, 0.114));
-                    highp float spec = pow(max(dot(norm, H), 0.0), 26.0) * rawNdotL * shadowVis * smoothstep(0.10, 0.55, luma);
-                    highp float fres = pow(1.0 - max(dot(norm, V), 0.0), 3.6);
-                    finalCol += vec3(1.0, 0.95, 0.86) * (spec * 0.18);
-                    finalCol += vec3(0.62, 0.72, 0.84) * (fres * 0.09 * skyFactor);
+                    highp float spec = pow(max(dot(norm, H), 0.0), 42.0) * rawNdotL * shadowVis * smoothstep(0.22, 0.72, luma);
+                    highp float fres = pow(1.0 - max(dot(norm, V), 0.0), 4.5);
+                    finalCol += vec3(1.0, 0.96, 0.90) * (spec * 0.045);
+                    finalCol += vec3(0.62, 0.72, 0.84) * (fres * 0.022 * skyFactor);
                     finalCol = clamp(finalCol, 0.0, 1.0);
                 }
 

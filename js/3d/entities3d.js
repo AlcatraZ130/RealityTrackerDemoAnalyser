@@ -30,6 +30,11 @@ class Entities3dRenderer extends Initializable {
     pendingTexPaths = {};
     pendingTexFetches = new Set();
     failedTexModels = new Set();
+    wreckMeshCache = {};
+    pendingWreckFetches = new Set();
+    failedWreckModels = new Set();
+    wreckTexCache = {};
+    pendingWreckTex = new Set();
     _preloadInProgress = false;
     _preloadFinished = false;
     
@@ -93,21 +98,65 @@ class Entities3dRenderer extends Initializable {
             in vec3 aVertexPosition;
             in vec3 aVertexNormal;
             in vec2 aVertexUV;
+            in vec3 aPos1;
+            in vec3 aNorm1;
+            in vec4 aBoneData;
 
             uniform mat4 uModelMatrix;
             uniform mat4 uViewMatrix;
             uniform mat4 uProjectionMatrix;
+            uniform int uUseSkinning;
+            uniform int uBoneSlot;
+            uniform vec2 uSkinScales;
+            uniform sampler2D uBoneTex;
 
             out vec3 vNormal;
             out vec3 vWorldPos;
             out vec2 vUV;
 
             void main(void) {
-                vec4 worldPos = uModelMatrix * vec4(aVertexPosition, 1.0);
+                vec3 pos;
+                vec3 nrm;
+                vec2 uvOut;
+
+                if (uUseSkinning == 1) {
+                    vec3 q0 = aVertexPosition * uSkinScales.x;
+                    vec3 q1 = aPos1 * uSkinScales.x;
+                    int b0 = int(aBoneData.x + 0.5) * 3;
+                    int b1 = int(aBoneData.y + 0.5) * 3;
+                    float w0 = aBoneData.z * (1.0 / 255.0);
+                    float w1 = 1.0 - w0;
+
+                    vec4 r00 = texelFetch(uBoneTex, ivec2(b0,     uBoneSlot), 0);
+                    vec4 r01 = texelFetch(uBoneTex, ivec2(b0 + 1, uBoneSlot), 0);
+                    vec4 r02 = texelFetch(uBoneTex, ivec2(b0 + 2, uBoneSlot), 0);
+                    vec3 p0 = vec3(dot(r00.xyz, q0) + r00.w, dot(r01.xyz, q0) + r01.w, dot(r02.xyz, q0) + r02.w);
+                    vec3 n0 = vec3(dot(r00.xyz, aVertexNormal), dot(r01.xyz, aVertexNormal), dot(r02.xyz, aVertexNormal));
+
+                    if (w1 > 0.002) {
+                        vec4 r10 = texelFetch(uBoneTex, ivec2(b1,     uBoneSlot), 0);
+                        vec4 r11 = texelFetch(uBoneTex, ivec2(b1 + 1, uBoneSlot), 0);
+                        vec4 r12 = texelFetch(uBoneTex, ivec2(b1 + 2, uBoneSlot), 0);
+                        vec3 p1 = vec3(dot(r10.xyz, q1) + r10.w, dot(r11.xyz, q1) + r11.w, dot(r12.xyz, q1) + r12.w);
+                        vec3 n1 = vec3(dot(r10.xyz, aNorm1), dot(r11.xyz, aNorm1), dot(r12.xyz, aNorm1));
+                        pos = p0 * w0 + p1 * w1;
+                        nrm = normalize(n0 * w0 + n1 * w1);
+                    } else {
+                        pos = p0;
+                        nrm = normalize(n0);
+                    }
+                    uvOut = aVertexUV * uSkinScales.y;
+                } else {
+                    pos = aVertexPosition;
+                    nrm = aVertexNormal;
+                    uvOut = aVertexUV;
+                }
+
+                vec4 worldPos = uModelMatrix * vec4(pos, 1.0);
                 gl_Position = uProjectionMatrix * uViewMatrix * worldPos;
-                vNormal = normalize(mat3(uModelMatrix) * aVertexNormal);
+                vNormal = normalize(mat3(uModelMatrix) * nrm);
                 vWorldPos = worldPos.xyz;
-                vUV = aVertexUV;
+                vUV = uvOut;
             }
         `;
 
@@ -127,6 +176,10 @@ class Entities3dRenderer extends Initializable {
             uniform vec3 uSunDir;
             uniform vec3 uCameraPos;
             uniform int uUsePrReflections;
+            uniform float uMaterialSpec;
+            uniform float uCharredMix;
+            uniform sampler2D uWreckTex;
+            uniform int uHasWreckTex;
             uniform mat4 uLightSpaceMatrix;
             uniform sampler2DShadow uShadowMap;
             uniform int uUseShadows;
@@ -197,19 +250,30 @@ class Entities3dRenderer extends Initializable {
                     sampleUV.y = cMin + (0.004 + localV * 0.992) * cSize;
                 }
                 vec3 baseCol = (uUseTexture == 1) ? texture(uEntityTex, sampleUV).rgb : uTeamColor;
+                if (uCharredMix > 0.01) {
+                    // Authentic BF2/PR Wreck charred soot & burnt-metal overlay using real prwreck_1024x1024_w.webp
+                    float lum = dot(baseCol, vec3(0.299, 0.587, 0.114));
+                    vec3 desat = mix(baseCol, vec3(lum), 0.72);
+                    vec3 sootCol = (uHasWreckTex == 1)
+                        ? texture(uWreckTex, sampleUV * 1.35).rgb
+                        : vec3(0.24, 0.22, 0.20);
+                    vec3 charred = desat * mix(vec3(0.15, 0.14, 0.13), sootCol * 0.65, 0.80);
+                    baseCol = mix(baseCol, charred, uCharredMix);
+                }
                 vec3 finalCol = baseCol * lighting;
 
-                if (uUsePrReflections == 1) {
-                    // Exact PR RealityDirectXTK.fxh RDirectXTK_ComputeLights (SpecPower = 32.0) + RaShaderBM env reflection
+                if (uUsePrReflections == 1 && uMaterialSpec > 0.01) {
+                    // Material-aware PR Reflections: matte cloth/sandbags/wood = ~0, gunmetal = ~0.40, painted metal vehicles = ~0.72
                     vec3 V = normalize(uCameraPos - vWorldPos);
                     vec3 H = normalize(sunDir + V);
                     float luma = dot(baseCol, vec3(0.299, 0.587, 0.114));
-                    float gloss = smoothstep(0.06, 0.48, luma);
-                    float spec = pow(max(dot(norm, H), 0.0), 32.0) * rawNdotL * shadowVis * gloss;
-                    float fresnel = pow(1.0 - max(dot(norm, V), 0.0), 3.5);
+                    float gloss = smoothstep(0.08, 0.52, luma) * (1.0 - uCharredMix * 0.85) * uMaterialSpec;
+                    float specPow = mix(18.0, 40.0, uMaterialSpec);
+                    float spec = pow(max(dot(norm, H), 0.0), specPow) * rawNdotL * shadowVis * gloss;
+                    float fresnel = pow(1.0 - max(dot(norm, V), 0.0), 3.8);
                     vec3 skyReflCol = mix(vec3(0.42, 0.48, 0.56), vec3(0.76, 0.85, 0.96), skyFactor);
                     finalCol += vec3(1.0, 0.96, 0.88) * (spec * 0.30);
-                    finalCol = mix(finalCol, skyReflCol, clamp(fresnel * (gloss * 0.25), 0.0, 0.25));
+                    finalCol = mix(finalCol, skyReflCol, clamp(fresnel * (gloss * 0.22), 0.0, 0.22));
                     finalCol = clamp(finalCol, 0.0, 1.0);
                 }
 
@@ -235,6 +299,9 @@ class Entities3dRenderer extends Initializable {
         this.aVertexPosition = gl.getAttribLocation(prog, 'aVertexPosition');
         this.aVertexNormal = gl.getAttribLocation(prog, 'aVertexNormal');
         this.aVertexUV = gl.getAttribLocation(prog, 'aVertexUV');
+        this.aPos1 = gl.getAttribLocation(prog, 'aPos1');
+        this.aNorm1 = gl.getAttribLocation(prog, 'aNorm1');
+        this.aBoneData = gl.getAttribLocation(prog, 'aBoneData');
         this.uModelMatrix = gl.getUniformLocation(prog, 'uModelMatrix');
         this.uViewMatrix = gl.getUniformLocation(prog, 'uViewMatrix');
         this.uProjectionMatrix = gl.getUniformLocation(prog, 'uProjectionMatrix');
@@ -246,17 +313,55 @@ class Entities3dRenderer extends Initializable {
         this.uSunDir = gl.getUniformLocation(prog, 'uSunDir');
         this.uCameraPos = gl.getUniformLocation(prog, 'uCameraPos');
         this.uUsePrReflections = gl.getUniformLocation(prog, 'uUsePrReflections');
+        this.uMaterialSpec = gl.getUniformLocation(prog, 'uMaterialSpec');
+        this.uCharredMix = gl.getUniformLocation(prog, 'uCharredMix');
+        this.uWreckTex = gl.getUniformLocation(prog, 'uWreckTex');
+        this.uHasWreckTex = gl.getUniformLocation(prog, 'uHasWreckTex');
+        this.uUseSkinning = gl.getUniformLocation(prog, 'uUseSkinning');
+        this.uBoneSlot = gl.getUniformLocation(prog, 'uBoneSlot');
+        this.uSkinScales = gl.getUniformLocation(prog, 'uSkinScales');
+        this.uBoneTex = gl.getUniformLocation(prog, 'uBoneTex');
         this.uLightSpaceMatrix = gl.getUniformLocation(prog, 'uLightSpaceMatrix');
         this.uShadowMap = gl.getUniformLocation(prog, 'uShadowMap');
         this.uUseShadows = gl.getUniformLocation(prog, 'uUseShadows');
 
-        // Lightweight depth-only shadow caster shader
+        // Lightweight depth-only shadow caster shader (supports both rigid & GPU-skinned soldiers/ragdolls)
         const shadowVs = `#version 300 es
             in vec3 aVertexPosition;
+            in vec3 aPos1;
+            in vec4 aBoneData;
             uniform mat4 uModelMatrix;
             uniform mat4 uLightSpaceMatrix;
+            uniform int uUseSkinning;
+            uniform int uBoneSlot;
+            uniform float uSkinPosScale;
+            uniform sampler2D uBoneTex;
             void main(void) {
-                gl_Position = uLightSpaceMatrix * uModelMatrix * vec4(aVertexPosition, 1.0);
+                vec3 pos;
+                if (uUseSkinning == 1) {
+                    vec3 q0 = aVertexPosition * uSkinPosScale;
+                    vec3 q1 = aPos1 * uSkinPosScale;
+                    int b0 = int(aBoneData.x + 0.5) * 3;
+                    int b1 = int(aBoneData.y + 0.5) * 3;
+                    float w0 = aBoneData.z * (1.0 / 255.0);
+                    float w1 = 1.0 - w0;
+                    vec4 r00 = texelFetch(uBoneTex, ivec2(b0,     uBoneSlot), 0);
+                    vec4 r01 = texelFetch(uBoneTex, ivec2(b0 + 1, uBoneSlot), 0);
+                    vec4 r02 = texelFetch(uBoneTex, ivec2(b0 + 2, uBoneSlot), 0);
+                    vec3 p0 = vec3(dot(r00.xyz, q0) + r00.w, dot(r01.xyz, q0) + r01.w, dot(r02.xyz, q0) + r02.w);
+                    if (w1 > 0.002) {
+                        vec4 r10 = texelFetch(uBoneTex, ivec2(b1,     uBoneSlot), 0);
+                        vec4 r11 = texelFetch(uBoneTex, ivec2(b1 + 1, uBoneSlot), 0);
+                        vec4 r12 = texelFetch(uBoneTex, ivec2(b1 + 2, uBoneSlot), 0);
+                        vec3 p1 = vec3(dot(r10.xyz, q1) + r10.w, dot(r11.xyz, q1) + r11.w, dot(r12.xyz, q1) + r12.w);
+                        pos = p0 * w0 + p1 * w1;
+                    } else {
+                        pos = p0;
+                    }
+                } else {
+                    pos = aVertexPosition;
+                }
+                gl_Position = uLightSpaceMatrix * uModelMatrix * vec4(pos, 1.0);
             }
         `;
         const shadowFs = `#version 300 es
@@ -270,8 +375,14 @@ class Entities3dRenderer extends Initializable {
         if (gl.getProgramParameter(sProg, gl.LINK_STATUS)) {
             this.shadowProgram = sProg;
             this.sVertexPosition = gl.getAttribLocation(sProg, 'aVertexPosition');
+            this.sPos1 = gl.getAttribLocation(sProg, 'aPos1');
+            this.sBoneData = gl.getAttribLocation(sProg, 'aBoneData');
             this.sModelMatrix = gl.getUniformLocation(sProg, 'uModelMatrix');
             this.sLightSpaceMatrix = gl.getUniformLocation(sProg, 'uLightSpaceMatrix');
+            this.sUseSkinning = gl.getUniformLocation(sProg, 'uUseSkinning');
+            this.sBoneSlot = gl.getUniformLocation(sProg, 'uBoneSlot');
+            this.sSkinPosScale = gl.getUniformLocation(sProg, 'uSkinPosScale');
+            this.sBoneTex = gl.getUniformLocation(sProg, 'uBoneTex');
         }
         this._shadowCasters = [];
 
@@ -333,10 +444,12 @@ class Entities3dRenderer extends Initializable {
     }
 
     _prewarmPredictiveModularAssets() {
+        if (typeof window !== "undefined" && window.soldierAnimator && typeof window.soldierAnimator.ensureLoaded === "function") {
+            window.soldierAnimator.ensureLoaded();
+        }
         if (this._prewarmedPredictive || typeof SOLDIER_LOADOUT_DB === "undefined" || !SOLDIER_LOADOUT_DB) return;
         this._prewarmedPredictive = true;
         const db = SOLDIER_LOADOUT_DB;
-        // Pre-warm core predictive secondary equipment weapons (small JSONs) so they appear immediately on first action
         const coreEquipKeys = ["epipen", "medikit", "dressing", "shovel", "frag", "smoke", "mine_at", "c4", "ammokit"];
         if (db.equipDefaults && db.weapons) {
             for (const ek of coreEquipKeys) {
@@ -346,7 +459,6 @@ class Entities3dRenderer extends Initializable {
                 }
             }
         }
-        // Pre-warm active factions' stand/crouch/prone rifle bodies so crouched/prone soldiers never drop to legacy meshes
         if (db.factionDefaults && db.bodies) {
             const facList = [];
             if (typeof OpForTeam !== "undefined" && OpForTeam) facList.push(String(OpForTeam).toLowerCase());
@@ -360,9 +472,7 @@ class Entities3dRenderer extends Initializable {
                     const be = bName ? db.bodies[bName] : null;
                     if (be && be.g && !seenG.has(be.g)) {
                         seenG.add(be.g);
-                        this.fetchModularMeshAsync(`b_${be.g}_rifle_stand`, false);
-                        this.fetchModularMeshAsync(`b_${be.g}_rifle_crouch`, false);
-                        this.fetchModularMeshAsync(`b_${be.g}_rifle_prone`, false);
+                        this.fetchModularMeshAsync(`b_${be.g}`, false);
                     }
                 }
             }
@@ -798,7 +908,7 @@ class Entities3dRenderer extends Initializable {
         // Priority 1: Base Universal Fallbacks & Standard Riflemen
         queue.push('soldier_stand', 'soldier_crouch', 'soldier_prone');
         queue.push('vehicle_ammocache', 'vehicle_rallypoint_ru_placeable', 'vehicle_rallypoint_us_placeable');
-        queue.push('fob_deployable_firebase', 'fob_insurgent_hideout');
+        queue.push('fob_deployable_firebase', 'fob_deployable_firebase_foundation', 'fob_insurgent_hideout');
 
         // Priority 2: Faction Rifleman Models (90% of soldiers on screen)
         const opforRaw = (typeof window.OpForTeam !== "undefined" && window.OpForTeam) || 'ru';
@@ -1644,6 +1754,7 @@ class Entities3dRenderer extends Initializable {
         gl.depthMask(true);
         this._xrayQueue = isWallhack ? [] : null;
         this._inXrayPass = false;
+        this._allowShadowThisDraw = true;
         this._shadowCasters = [];
         this._afterburnerQueue = [];
 
@@ -1652,10 +1763,40 @@ class Entities3dRenderer extends Initializable {
         const useShadows = !!(renderer3d.shadowsActiveThisFrame && renderer3d.shadowDepthTex);
         const usePrRefl = (typeof options_3dPrReflections !== "undefined" && !!options_3dPrReflections) ? 1 : 0;
         const cam = renderer3d.cameraPos;
+        // Precompute per-frame ViewProjection & fog cutoff for fast soldier visibility/animation culling
+        if (!this._cullVpMat) this._cullVpMat = mat4.create();
+        mat4.multiply(this._cullVpMat, projectionMatrix, viewMatrix);
+        const useFogCull = (typeof options_3dFog !== "undefined") ? !!options_3dFog : true;
+        const fogCfgCull = (useFogCull && typeof renderer3d.getMapFogConfig === "function") ? renderer3d.getMapFogConfig() : null;
+        this._cullFogDist = (fogCfgCull && fogCfgCull.effectiveDist > 25.0)
+            ? (fogCfgCull.effectiveDist + 20.0)
+            : 1600.0;
+        // Zoom-aware screen-space LOD factor: zooming in (narrow FOV) restores full textures, models & animations!
+        const curFovDeg = (renderer3d && typeof renderer3d.fov === "number" && renderer3d.fov > 0.5) ? renderer3d.fov : 60.0;
+        this._cullZoomScale = Math.max(1.0, Math.tan(30.0 * Math.PI / 180.0) / Math.max(0.015, Math.tan(curFovDeg * 0.5 * Math.PI / 180.0)));
+        this._cullCamMapX = cam[0];
+        this._cullCamMapY = cam[1];
+        this._cullCamMapZ = -cam[2];
+        this._cullNowMs = nowMs;
+        this._cullFrameId = (this._cullFrameId || 0) + 1;
+
+        if (typeof window !== "undefined" && window.soldierAnimator) {
+            window.soldierAnimator.beginFrame(gl);
+        }
         gl.useProgram(this.program);
         if (this.uSunDir !== null) gl.uniform3f(this.uSunDir, sunDir[0], sunDir[1], sunDir[2]);
         if (this.uCameraPos !== null) gl.uniform3f(this.uCameraPos, cam[0], cam[1], cam[2]);
         if (this.uUsePrReflections !== null) gl.uniform1i(this.uUsePrReflections, usePrRefl);
+        if (this.uMaterialSpec !== null) gl.uniform1f(this.uMaterialSpec, 0.72);
+        if (this.uCharredMix !== null) gl.uniform1f(this.uCharredMix, 0.0);
+        if (this.uWreckTex !== null) gl.uniform1i(this.uWreckTex, 2);
+        if (this.uHasWreckTex !== null) gl.uniform1i(this.uHasWreckTex, 0);
+        if (this.uUseSkinning !== null) gl.uniform1i(this.uUseSkinning, 0);
+        if (this.uBoneTex !== null) gl.uniform1i(this.uBoneTex, 3);
+        if (window.soldierAnimator && window.soldierAnimator.boneTex) {
+            gl.activeTexture(gl.TEXTURE3);
+            gl.bindTexture(gl.TEXTURE_2D, window.soldierAnimator.boneTex);
+        }
         gl.activeTexture(gl.TEXTURE5);
         gl.bindTexture(gl.TEXTURE_2D, useShadows ? renderer3d.shadowDepthTex : (renderer3d.shadowDummyTex || null));
         if (this.uShadowMap !== null) gl.uniform1i(this.uShadowMap, 5);
@@ -1699,6 +1840,7 @@ class Entities3dRenderer extends Initializable {
                 mat4.translate(modelMatrix, modelMatrix, [ent.x, finalY, -ent.z]);
                 mat4.rotateY(modelMatrix, modelMatrix, -(ent.yaw * Math.PI / 180));
 
+                if (this.uMaterialSpec !== null) gl.uniform1f(this.uMaterialSpec, 0.08);
                 this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, teamCol, false);
             }
         }
@@ -1718,6 +1860,20 @@ class Entities3dRenderer extends Initializable {
                 if (!showEmptyVehicles && (!v.Passengers || v.Passengers.size === 0)) continue;
                 if (v.isClimbingVehicle) continue;
 
+                const vIdNum = Number(vId);
+                const isFpvVehicle = !!(fpvState && fpvState.active && vIdNum === Number(fpvState.fpvVehicleId));
+                const isSelectedVeh = (!isFpvVehicle && typeof SelectedVehicle !== "undefined" && SelectedVehicle == v.id);
+
+                // Early visibility culling BEFORE model fetch & pose math: skip off-screen/fogged/occluded ground vehicles!
+                const rawVX = (typeof v.getX === "function") ? v.getX() : v.X;
+                const rawVY = (typeof v.getY === "function") ? v.getY() : (v.Y || 0);
+                const rawVZ = (typeof v.getZ === "function") ? v.getZ() : v.Z;
+                const vehMaxRange = v.isFlyingVehicle ? Math.max(this._cullFogDist || 460.0, 950.0) : (this._cullFogDist || 460.0);
+                if (!v.isFlyingVehicle && rawVX != null && !isNaN(rawVX) && rawVZ != null && !isNaN(rawVZ) &&
+                    this._isSoldierVisibilityCulled(v, rawVX, rawVY + 1.4, rawVZ, isSelectedVeh, isFpvVehicle, isWallhack, vehMaxRange)) {
+                    continue;
+                }
+
                 const meshKey = this.getVehicleMeshKey(v);
                 if (!meshKey) continue;
 
@@ -1734,8 +1890,11 @@ class Entities3dRenderer extends Initializable {
                 const rotDeg = pose.rotDeg;
                 const modelMatrix = pose.modelMatrix;
 
-                const vIdNum = Number(vId);
-                const isFpvVehicle = !!(fpvState && fpvState.active && Number(fpvState.fpvVehicleId) === vIdNum);
+                const vehCamDist = Math.hypot(pose.posX - (this._cullCamMapX || 0), (pose.smoothY + 1.4) - (this._cullCamMapY || 0), pose.posZ - (this._cullCamMapZ || 0));
+                const vehEffDist = vehCamDist / (this._cullZoomScale || 1.0);
+                const allowVehTex = (isFpvVehicle || isSelectedVeh || vehEffDist < 550.0);
+                this._allowShadowThisDraw = (vehCamDist < 185.0);
+                // Keep real vehicle hull & turret visible in 1PV — camera rides rigidly with the pitching turret!
                 const hideFpvHull = false;
                 const isSelected = (!isFpvVehicle && typeof SelectedVehicle !== "undefined" && SelectedVehicle == v.id);
                 // Team 1 is OpFor/Red, Team 2 is BluFor/Blue
@@ -1780,11 +1939,21 @@ class Entities3dRenderer extends Initializable {
                     }
                 }
 
-                // Render Vehicle Model (with animated rotors & wheels)
-                this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, turretRelYawRad, true, !isFpvVehicle, hideFpvHull, null, animState);
+                // Smooth predictive turret/barrel pitch alignment before firing (shared identically with 1PV camera!)
+                let turretPitchRad = 0.0;
+                if (activeMesh && activeMesh.isMultiPart && activeMesh.turret) {
+                    turretPitchRad = this.getVehicleTurretPitchRad(v, pose.posX, pose.smoothY + 2.0, pose.posZ);
+                }
 
-                // Render visible vehicle passengers inside/on vehicle
+                // Render Vehicle Model (with animated rotors, wheels & smooth turret yaw/pitch — painted metal specular)
+                if (this.uMaterialSpec !== null) gl.uniform1f(this.uMaterialSpec, 0.72);
+                this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, turretRelYawRad, allowVehTex, !isFpvVehicle, hideFpvHull, null, animState, turretPitchRad);
+
+                // Render visible vehicle passengers inside/on vehicle (skip animating crews behind camera, in fog, or occluded!)
                 if (v.Passengers && (v.Passengers.size > 0 || v.Passengers.length > 0) && typeof AllPlayers !== "undefined") {
+                    const crewCulled = !isFpvVehicle && !isSelected && !isWallhack &&
+                        this._isSoldierVisibilityCulled(v, pose.posX, pose.smoothY + 1.0, pose.posZ, false, false, false, 180.0);
+                    if (crewCulled) continue;
                     const passengerIds = Array.from(v.Passengers)
                         .map((id) => Number((typeof id === "object" && id !== null) ? id.id : id))
                         .filter((id) => Number.isFinite(id))
@@ -1843,9 +2012,17 @@ class Entities3dRenderer extends Initializable {
         }
 
         // ---------------------------------------------------------------------
+        // 2b. Render Destroyed Vehicle Wrecks (PR geom2 charred models + crash fall)
+        // ---------------------------------------------------------------------
+        this.drawVehicleWrecks(viewMatrix, projectionMatrix);
+
+        // ---------------------------------------------------------------------
         // 3. Render Live Demo Soldiers (Alive with Anti-Clipping + Separation, Climbing/Parachute & Dead)
         // ---------------------------------------------------------------------
         if (typeof AllPlayers !== "undefined") {
+            if (typeof window !== "undefined" && typeof window._debugUpdateDynamicStances === "function") {
+                window._debugUpdateDynamicStances(this._getContinuousPlaybackTimeSec());
+            }
             const hasHm = (typeof heightmap !== "undefined" && heightmap && heightmap.initialized);
             const hasBh = (typeof buildingHeightmap !== "undefined" && buildingHeightmap && buildingHeightmap.initialized);
             const hasWallSolver = hasBh && (typeof buildingHeightmap.resolveSoldierWallCollision === "function");
@@ -1892,6 +2069,12 @@ class Entities3dRenderer extends Initializable {
                 const isSquad = (typeof SelectedSquadTeam !== "undefined" && typeof SelectedSquadNumber !== "undefined" &&
                                  p.team == SelectedSquadTeam && p.squad == SelectedSquadNumber);
 
+                // Fast 4-stage visibility culler (zoom-aware max range so zooming in with optics shows distant soldiers!)
+                const soldierMaxRange = Math.min(this._cullFogDist || 1600.0, 280.0 * (this._cullZoomScale || 1.0));
+                if (this._isSoldierVisibilityCulled(p, posX, Math.max(posY, supportY), posZ, isSelected, isFpvPlayer, isWallhack, soldierMaxRange)) {
+                    continue;
+                }
+
                 let rotDeg;
                 if (climbVeh) {
                     const vRot = (typeof climbVeh.getRotation === "function") ? climbVeh.getRotation() : (climbVeh.rotation || 0);
@@ -1904,42 +2087,67 @@ class Entities3dRenderer extends Initializable {
 
                 if (!p.isAlive) {
                     // -------------------------------------------------------------
-                    // A. Dead Soldier: Lying Flat on Surface/Terrain, Tinted Gray
+                    // A. Dead Soldier: Authentic BF2 13-Particle Verlet Ragdoll (`ragdollinit.con`)
+                    //    + Faction/Map Camo Skin (No Kit / No Weapon)
                     // -------------------------------------------------------------
+                    const curTimeSec = this._getContinuousPlaybackTimeSec();
+                    const dState = (typeof window.getPlayerDeathState === "function")
+                        ? window.getPlayerDeathState(playerNumId, curTimeSec)
+                        : null;
                     const deadFloorY = Math.max(terrainH, supportY, posY - 0.85);
                     const deadTeamCol = (p.team === 1) ? this.colorDeadTeam1 : this.colorDeadTeam2;
-                    const deadMatrix = mat4.create();
-                    mat4.translate(deadMatrix, deadMatrix, [posX, deadFloorY + 0.28, -posZ]);
-                    mat4.rotateY(deadMatrix, deadMatrix, -(rotDeg * Math.PI / 180));
-                    mat4.rotateX(deadMatrix, deadMatrix, Math.PI / 2);
 
-                    if (!this.renderModularSoldier(p, "stand", deadMatrix, viewMatrix, projectionMatrix, deadTeamCol, isSelected, false, !isFpvPlayer, isFpvPlayer, true)) {
-                        const deadMeshKey = 'soldier_stand';
-                        let activeMesh = this.gpuMeshCache[deadMeshKey];
-                        if (!activeMesh) {
-                            this.fetchModelAsync(deadMeshKey);
+                    const anim = (typeof window !== "undefined" && window.soldierAnimator && window.soldierAnimator.ready)
+                        ? window.soldierAnimator.evaluateDeadSoldierRagdoll(p, dState, curTimeSec, posX, posY, posZ, deadFloorY, rotDeg, gl)
+                        : null;
+
+                    if (anim) {
+                        const deadMatrix = mat4.create();
+                        mat4.translate(deadMatrix, deadMatrix, [anim.anchorX, anim.anchorFloorY, -anim.anchorZ]);
+                        if (this.renderModularSoldier(p, "stand", deadMatrix, viewMatrix, projectionMatrix, deadTeamCol, isSelected, true, !isFpvPlayer, isFpvPlayer, true, { preSolvedSlot: anim.slot })) {
                             continue;
                         }
-                        const deadLift = (typeof activeMesh.maxZ === "number" && activeMesh.maxZ > 0.1)
-                            ? Math.min(0.48, Math.max(0.25, activeMesh.maxZ * 0.60))
-                            : 0.25;
-                        const modelMatrix = mat4.create();
-                        mat4.translate(modelMatrix, modelMatrix, [posX, deadFloorY + deadLift, -posZ]);
-                        mat4.rotateY(modelMatrix, modelMatrix, -(rotDeg * Math.PI / 180));
-                        mat4.rotateX(modelMatrix, modelMatrix, Math.PI / 2);
-
-                        this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, deadTeamCol, isSelected, 0.0, false, !isFpvPlayer, isFpvPlayer);
+                    } else if (typeof window !== "undefined" && window.soldierAnimator) {
+                        window.soldierAnimator.ensureLoaded();
                     }
+
+                    // Fallback while binary modular mesh / animBank finishes initial fetch
+                    const deadMeshKey = 'soldier_stand';
+                    let activeMesh = this.gpuMeshCache[deadMeshKey];
+                    if (!activeMesh) {
+                        this.fetchModelAsync(deadMeshKey);
+                        continue;
+                    }
+                    const modelMatrix = mat4.create();
+                    mat4.translate(modelMatrix, modelMatrix, [posX, deadFloorY + 0.20, -posZ]);
+                    mat4.rotateY(modelMatrix, modelMatrix, -(rotDeg * Math.PI / 180.0));
+                    mat4.rotateX(modelMatrix, modelMatrix, Math.PI * 0.49);
+                    this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, deadTeamCol, isSelected, 0.0, false, !isFpvPlayer, isFpvPlayer);
                     continue;
                 }
 
                 const teamCol = isSquad ? this.colorSquad : ((p.team == 1) ? this.colorTeam1 : this.colorTeam2);
                 let stance = "stand";
+                const spdKmh = (typeof getEntitySpeedKmh === "function") ? getEntitySpeedKmh(p) : 0;
+                const curTimeAlive = this._getContinuousPlaybackTimeSec();
+                let justRevivedProne = false;
+                if (!climbVeh && spdKmh < 4.5 && typeof PlayerDeathTimeline !== "undefined" && PlayerDeathTimeline[playerNumId]) {
+                    const dList = PlayerDeathTimeline[playerNumId];
+                    for (let k = dList.length - 1; k >= 0; k--) {
+                        const rt = dList[k].reviveTimeSec;
+                        if (rt < 1e8 && curTimeAlive >= rt && curTimeAlive - rt < 2.2) {
+                            justRevivedProne = true;
+                            break;
+                        }
+                    }
+                }
                 const forcedDbgStance = (typeof window !== "undefined" && window._debugForcedStances) ? window._debugForcedStances[playerNumId] : null;
-                if (forcedDbgStance && !climbVeh) {
+                if (justRevivedProne) {
+                    // Authentic PR rule: revived players ALWAYS revive into prone!
+                    stance = "prone";
+                } else if (forcedDbgStance && !climbVeh) {
                     stance = forcedDbgStance;
                 } else if (!climbVeh) {
-                    const spdKmh = (typeof getEntitySpeedKmh === "function") ? getEntitySpeedKmh(p) : 0;
                     if (spdKmh >= 6.0) {
                         stance = "stand";
                     } else if (spdKmh >= 1.8) {
@@ -1952,7 +2160,7 @@ class Entities3dRenderer extends Initializable {
                 }
 
                 const stancePelvisOffset = (stance === "prone") ? 0.15 : ((stance === "crouch") ? 0.50 : 0.85);
-                const onResolvedSurface = (posY - supportY <= 1.55) && (posY - supportY >= -0.75);
+                const onResolvedSurface = !climbVeh && (posY - supportY <= 1.55) && (posY - supportY >= -0.75);
                 let floorY = onResolvedSurface ? supportY : Math.max(supportY, posY - stancePelvisOffset);
                 if (floorY < terrainH) floorY = terrainH;
 
@@ -1961,7 +2169,7 @@ class Entities3dRenderer extends Initializable {
                     const modMatrix = mat4.create();
                     mat4.translate(modMatrix, modMatrix, [posX, floorY, -posZ]);
                     mat4.rotateY(modMatrix, modMatrix, -(rotDeg * Math.PI / 180));
-                    if (!this.renderModularSoldier(p, stance, modMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, true, !isFpvPlayer, isFpvPlayer, false)) {
+                    if (!this.renderModularSoldier(p, stance, modMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, true, !isFpvPlayer, isFpvPlayer, false, { x: posX, y: posY, z: posZ, floorY, rotDeg })) {
                         const meshKey = this.getSoldierMeshKey(p, stance);
                         let activeMesh = this.gpuMeshCache[meshKey] || this.gpuMeshCache['soldier_stand'];
                         if (!activeMesh) {
@@ -1984,6 +2192,15 @@ class Entities3dRenderer extends Initializable {
                     const wr = buildingHeightmap.resolveSoldierWallCollision(posX, floorY, posZ, stance, rotDeg, 0.68);
                     colX = wr.x;
                     colZ = wr.z;
+                }
+
+                // Smooth predictive horizontal yaw alignment toward target / projectile launch direction (zero snapping!)
+                if (typeof window.getPlayerAimState === "function") {
+                    const pAim = window.getPlayerAimState(playerNumId, this._getContinuousPlaybackTimeSec(), posX, floorY + 1.35, posZ);
+                    if (pAim && pAim.targetYawDeg != null && pAim.weight > 0.001) {
+                        const dYaw = ((pAim.targetYawDeg - rotDeg + 540) % 360) - 180;
+                        rotDeg = ((rotDeg + dYaw * pAim.weight) % 360 + 360) % 360;
+                    }
                 }
 
                 liveOnFoot.push({
@@ -2034,7 +2251,12 @@ class Entities3dRenderer extends Initializable {
                 }
             }
 
-            // Step 3: Re-enforce wall clearance after crowd separation, smooth offset, re-sample floor & render
+            // Step 3A: Re-enforce wall clearance, compute final transforms & batch-evaluate all modular bone slots FIRST
+            // (so ONE single flushBoneTexture() uploads all soldiers with ZERO per-soldier GPU stalls!)
+            const animatorBatch = (typeof window !== "undefined" && window.soldierAnimator && window.soldierAnimator.ready) ? window.soldierAnimator : null;
+            const batchStartSlot = animatorBatch ? animatorBatch.activeSlotCount : 0;
+            const curTimeBatch = this._getContinuousPlaybackTimeSec();
+
             for (let i = 0; i < nLive; i++) {
                 const s = liveOnFoot[i];
                 const p = s.p;
@@ -2079,12 +2301,60 @@ class Entities3dRenderer extends Initializable {
                 let finalFloorY = onResolvedFinal ? finalSupportY : Math.max(finalSupportY, s.rawY - stancePelvisOffset);
                 if (finalFloorY < finalTerrainH) finalFloorY = finalTerrainH;
 
+                s.finalX = finalX;
+                s.finalZ = finalZ;
+                s.finalFloorY = finalFloorY;
+                s.camDist = Math.hypot(finalX - (this._cullCamMapX || 0), (finalFloorY + 1.0) - (this._cullCamMapY || 0), finalZ - (this._cullCamMapZ || 0));
+                s.effDist = s.camDist / (this._cullZoomScale || 1.0);
+                // Zoom-aware Model LOD: keep full animated modular soldier up to 140m effective distance (and full detail when zoomed in!)
+                s.useLowPolyLod = (!s.isSelected && !s.isFpvPlayer && s.effDist > 140.0);
+                s.preEvalRes = null;
+
+                if (!s.useLowPolyLod && animatorBatch) {
+                    const layers = this.resolveModularSoldierLayers(p, s.stance, false);
+                    if (layers && this.modularMeshCache[layers.bodyKey]) {
+                        // Pass `gl = null` so bone data stays in CPU buffer until single batched flushBoneTexture()!
+                        s.preEvalRes = animatorBatch.evaluateLiveSoldier(
+                            p, s.stance, layers.gripName || "rifle",
+                            curTimeBatch, finalX, s.rawY, finalZ, finalFloorY, s.rotDeg,
+                            null, s.isFpvPlayer, s.effDist
+                        );
+                    }
+                }
+            }
+
+            // Single batched GPU upload for ALL live soldiers in view!
+            if (animatorBatch && animatorBatch.activeSlotCount > batchStartSlot) {
+                animatorBatch.flushBoneTexture(gl, batchStartSlot);
+            }
+
+            // Step 3B: Render all visible live soldiers (using pre-evaluated bone slots or low-poly distant LOD!)
+            for (let i = 0; i < nLive; i++) {
+                const s = liveOnFoot[i];
+                const p = s.p;
+                const finalX = s.finalX;
+                const finalZ = s.finalZ;
+                const finalFloorY = s.finalFloorY;
+
+                // Only cast shadows for close soldiers (< 55m) — cuts distant shadow-pass draw calls to zero!
+                this._allowShadowThisDraw = (s.camDist < 55.0);
+
                 const modMatrix = mat4.create();
                 mat4.translate(modMatrix, modMatrix, [finalX, finalFloorY, -finalZ]);
                 mat4.rotateY(modMatrix, modMatrix, -(s.rotDeg * Math.PI / 180));
 
-                if (!this.renderModularSoldier(p, s.stance, modMatrix, viewMatrix, projectionMatrix, s.teamCol, s.isSelected, true, !s.isFpvPlayer, s.isFpvPlayer, false)) {
-                    const meshKey = this.getSoldierMeshKey(p, s.stance);
+                const renderedModular = !s.useLowPolyLod && this.renderModularSoldier(
+                    p, s.stance, modMatrix, viewMatrix, projectionMatrix,
+                    s.teamCol, s.isSelected, true, !s.isFpvPlayer, false, false,
+                    {
+                        x: finalX, y: s.rawY, z: finalZ, floorY: finalFloorY, rotDeg: s.rotDeg,
+                        hideHeadFor1PV: s.isFpvPlayer,
+                        camDist: s.camDist,
+                        preEvalRes: s.preEvalRes
+                    }
+                );
+                if (!renderedModular) {
+                    const meshKey = s.useLowPolyLod ? `soldier_${s.stance}` : this.getSoldierMeshKey(p, s.stance);
                     let activeMesh = this.gpuMeshCache[meshKey];
                     if (!activeMesh) {
                         this.fetchModelAsync(meshKey);
@@ -2101,14 +2371,19 @@ class Entities3dRenderer extends Initializable {
                     mat4.translate(modelMatrix, modelMatrix, [finalX, finalFloorY + modelLift, -finalZ]);
                     mat4.rotateY(modelMatrix, modelMatrix, -(s.rotDeg * Math.PI / 180));
 
-                    this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, s.teamCol, s.isSelected, 0.0, true, !s.isFpvPlayer, s.isFpvPlayer);
+                    if (this.uMaterialSpec !== null) gl.uniform1f(this.uMaterialSpec, 0.0);
+                    this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, s.teamCol, s.isSelected, 0.0, !s.useLowPolyLod, !s.isFpvPlayer, s.isFpvPlayer);
                 }
             }
+            this._allowShadowThisDraw = true;
         }
 
         // ---------------------------------------------------------------------
         // 4. Render FOBs / Hideouts / Command Posts (AllFobs)
+        //    PR Rule: FOB < 50% progress renders ONLY the foundation (`fob_deployable_firebase_foundation`),
+        //    and transitions to the full built FOB (`fob_deployable_firebase`) once >= 50%!
         // ---------------------------------------------------------------------
+        const curTimeSecFob = this._getContinuousPlaybackTimeSec();
         if (typeof AllFobs !== "undefined") {
             for (const fobId in AllFobs) {
                 const fob = AllFobs[fobId];
@@ -2123,7 +2398,12 @@ class Entities3dRenderer extends Initializable {
                     ? (typeof window.OpForTeam !== "undefined" ? window.OpForTeam : "")
                     : (typeof window.BluForTeam !== "undefined" ? window.BluForTeam : "");
                 const isInsurgentFaction = ['hamas', 'taliban', 'meinsurgent', 'fsa', 'arf'].includes(fobFaction.toLowerCase());
-                const meshKey = isInsurgentFaction ? "fob_insurgent_hideout" : "fob_deployable_firebase";
+                const fobProg = (typeof window.getFobBuildProgress === "function")
+                    ? window.getFobBuildProgress(fob.id, curTimeSecFob)
+                    : 1.0;
+                const meshKey = isInsurgentFaction
+                    ? "fob_insurgent_hideout"
+                    : ((fobProg < 0.50) ? "fob_deployable_firebase_foundation" : "fob_deployable_firebase");
 
                 let activeMesh = this.gpuMeshCache[meshKey];
                 if (!activeMesh) {
@@ -2137,7 +2417,117 @@ class Entities3dRenderer extends Initializable {
                 const modelMatrix = mat4.create();
                 mat4.translate(modelMatrix, modelMatrix, [posX, baseElevY + groundOffset, -posZ]);
 
-                this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, teamCol, false);
+                // Matte burlap/sandbags/concrete for FOBs & foundations (with 3D selection highlight!)
+                const isSelectedFob = (typeof SelectedFob !== "undefined" && SelectedFob == fob.id);
+                if (this.uMaterialSpec !== null) gl.uniform1f(this.uMaterialSpec, 0.04);
+                this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelectedFob);
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // 4b. Render Predicted Supply Crates (Large = 2u, Small = 1u; persist until FOB destroyed)
+        // ---------------------------------------------------------------------
+        if (typeof window.getActivePredictedCrates === "function") {
+            const predCrates = window.getActivePredictedCrates(curTimeSecFob);
+            if (predCrates && predCrates.length > 0) {
+                const validFacs = new Set([
+                    "arg", "cf", "ch", "fr", "fsa", "gb", "ger", "idf", "mec", "mil",
+                    "nl", "pl", "ru", "saf", "tal", "us", "vnnva", "ww2ger", "ww2rus", "ww2usa"
+                ]);
+                for (let ci = 0; ci < predCrates.length; ci++) {
+                    const cr = predCrates[ci];
+                    const rawFac = (cr.team === 1)
+                        ? (typeof window.OpForTeam !== "undefined" ? String(window.OpForTeam || "") : "ru")
+                        : (typeof window.BluForTeam !== "undefined" ? String(window.BluForTeam || "") : "us");
+                    let fac = this.normalizeFaction ? this.normalizeFaction(rawFac) : rawFac.toLowerCase();
+                    if (fac === "usa") fac = "us";
+                    const basePrefix = (cr.units >= 2) ? "vehicle_fixed_supply_crate" : "vehicle_light_supply_crate";
+                    const meshKey = validFacs.has(fac) ? `${basePrefix}_${fac}` : basePrefix;
+
+                    let activeMesh = this.gpuMeshCache[meshKey];
+                    if (!activeMesh) {
+                        this.fetchModelAsync(meshKey);
+                        activeMesh = this.gpuMeshCache[basePrefix];
+                        if (!activeMesh) {
+                            this.fetchModelAsync(basePrefix);
+                            continue;
+                        }
+                    }
+
+                    // Resolve true landing surface (building rooftop OR terrain!)
+                    const hasHm = (typeof heightmap !== "undefined" && heightmap && heightmap.initialized);
+                    const hasBh = (typeof buildingHeightmap !== "undefined" && buildingHeightmap && buildingHeightmap.initialized && typeof buildingHeightmap.getSupportSurfaceY === "function");
+                    const terrainY = hasHm ? heightmap.getHeightFromCoords(cr.x, cr.z) : (cr.y || 0);
+                    const dropStartY = (cr.dropStartY != null) ? cr.dropStartY : (terrainY + 1.0);
+                    let surfaceY = hasBh ? buildingHeightmap.getSupportSurfaceY(cr.x, dropStartY, cr.z, terrainY) : terrainY;
+                    if (cr.fobY != null && cr.fobY > terrainY + 2.0 && surfaceY <= terrainY + 1.0) {
+                        // Rooftop FOB fallback when crate drops right beside roof edge
+                        if (Math.hypot(cr.x - (cr.fobX != null ? cr.fobX : cr.x), cr.z - (cr.fobZ != null ? cr.fobZ : cr.z)) <= 24.0) {
+                            surfaceY = cr.fobY;
+                        }
+                    }
+
+                    // 1. Pure vertical gravity fall from vehicle release altitude down onto rooftop/terrain!
+                    const fallDt = Math.max(0.0, curTimeSecFob - cr.tDrop);
+                    const dropH = Math.max(0.0, dropStartY - surfaceY);
+                    const tFallDur = Math.sqrt((2.0 * dropH) / 9.81);
+                    let cx = cr.x;
+                    let cz = cr.z;
+                    let cy = Math.max(surfaceY, dropStartY - 0.5 * 9.81 * fallDt * fallDt);
+                    let slopePitch = 0.0;
+                    let slopeRoll = 0.0;
+
+                    // 2. Weight & downhill sliding on inclined terrain after touchdown (flat roofs don't slide)
+                    const onTerrain = (surfaceY <= terrainY + 0.35);
+                    if (hasHm && onTerrain && fallDt > tFallDur) {
+                        const slideDt = fallDt - tFallDur;
+                        const hL = heightmap.getHeightFromCoords(cr.x - 1.0, cr.z);
+                        const hR = heightmap.getHeightFromCoords(cr.x + 1.0, cr.z);
+                        const hB = heightmap.getHeightFromCoords(cr.x, cr.z - 1.0);
+                        const hF = heightmap.getHeightFromCoords(cr.x, cr.z + 1.0);
+                        const dhdx = (hR - hL) * 0.5;
+                        const dhdz = (hF - hB) * 0.5;
+                        const nLen = Math.hypot(dhdx, 1.0, dhdz) || 1.0;
+                        const nx = -dhdx / nLen;
+                        const ny = 1.0 / nLen;
+                        const nz = -dhdz / nLen;
+                        const sinSlope = Math.hypot(nx, nz);
+
+                        // Heavy crate slides downhill when slope exceeds static friction (~13 deg)
+                        if (sinSlope > 0.22) {
+                            const accel = 9.81 * Math.max(0.0, sinSlope - 0.22 * ny);
+                            const drag = 0.85; // Heavy-weight ground friction damping
+                            const tS = Math.min(3.2, slideDt);
+                            const slideDist = Math.min(14.0, (accel / (drag * drag)) * (drag * tS - 1.0 + Math.exp(-drag * tS)));
+                            cx = cr.x + (nx / sinSlope) * slideDist;
+                            cz = cr.z + (nz / sinSlope) * slideDist;
+                            cy = heightmap.getHeightFromCoords(cx, cz);
+                        }
+
+                        // Align crate tilt to local terrain slope normal
+                        const hL2 = heightmap.getHeightFromCoords(cx - 0.8, cz);
+                        const hR2 = heightmap.getHeightFromCoords(cx + 0.8, cz);
+                        const hB2 = heightmap.getHeightFromCoords(cx, cz - 0.8);
+                        const hF2 = heightmap.getHeightFromCoords(cx, cz + 0.8);
+                        const gx = (hR2 - hL2) / 1.6;
+                        const gz = (hF2 - hB2) / 1.6;
+                        const yawR = (cr.rot || 0) * Math.PI / 180.0;
+                        const fwdG = gx * Math.sin(yawR) + gz * Math.cos(yawR);
+                        const rightG = gx * Math.cos(yawR) - gz * Math.sin(yawR);
+                        slopePitch = Math.max(-0.55, Math.min(0.55, Math.atan(fwdG)));
+                        slopeRoll = Math.max(-0.55, Math.min(0.55, -Math.atan(rightG)));
+                    }
+
+                    const groundOffset = (typeof activeMesh.groundOffset === "number") ? activeMesh.groundOffset : 0.0;
+                    const teamCol = (cr.team === 1) ? this.colorTeam1 : this.colorTeam2;
+                    const modelMatrix = mat4.create();
+                    mat4.translate(modelMatrix, modelMatrix, [cx, cy + groundOffset, -cz]);
+                    mat4.rotateY(modelMatrix, modelMatrix, -(cr.rot || 0) * Math.PI / 180.0);
+                    if (Math.abs(slopePitch) > 0.005) mat4.rotateX(modelMatrix, modelMatrix, slopePitch);
+                    if (Math.abs(slopeRoll) > 0.005) mat4.rotateZ(modelMatrix, modelMatrix, slopeRoll);
+                    if (this.uMaterialSpec !== null) gl.uniform1f(this.uMaterialSpec, 0.06);
+                    this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, teamCol, false);
+                }
             }
         }
 
@@ -2169,6 +2559,7 @@ class Entities3dRenderer extends Initializable {
                 const modelMatrix = mat4.create();
                 mat4.translate(modelMatrix, modelMatrix, [posX, baseElevY + groundOffset, -posZ]);
 
+                if (this.uMaterialSpec !== null) gl.uniform1f(this.uMaterialSpec, 0.05);
                 this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, teamCol, false);
             }
         }
@@ -2273,7 +2664,11 @@ class Entities3dRenderer extends Initializable {
 
             for (let i = 0; i < this._xrayQueue.length; i++) {
                 const item = this._xrayQueue[i];
-                this.renderSingleMesh(item.mesh, item.modelMatrix, viewMatrix, projectionMatrix, item.teamColor, item.isSelected, 0.0, false);
+                if (item.isSkinned) {
+                    this.renderSkinnedMesh(item.mesh, item.boneSlot, item.modelMatrix, viewMatrix, projectionMatrix, item.teamColor, item.isSelected, false, false, false, null);
+                } else {
+                    this.renderSingleMesh(item.mesh, item.modelMatrix, viewMatrix, projectionMatrix, item.teamColor, item.isSelected, 0.0, false);
+                }
             }
 
             gl.disable(gl.CULL_FACE);
@@ -2288,9 +2683,89 @@ class Entities3dRenderer extends Initializable {
         gl.depthMask(true);
     }
 
+    // Fast 4-stage visibility culler for soldiers & vehicle crews (Fog -> Frustum -> Terrain Hill -> Building LOS)
+    _isSoldierVisibilityCulled(ent, wx, wy, wz, isSelected, isFpvPlayer, isWallhack, maxRangeOverride = 0.0) {
+        if (isFpvPlayer || isSelected || isWallhack) return false;
+        const camX = this._cullCamMapX || 0.0;
+        const camY = this._cullCamMapY || 0.0;
+        const camZ = this._cullCamMapZ || 0.0;
+        const dx = wx - camX;
+        const dy = (wy + 1.0) - camY;
+        const dz = wz - camZ;
+        const distSq = dx * dx + dy * dy + dz * dz;
+        const maxDist = maxRangeOverride > 0.0 ? Math.min(this._cullFogDist || 460.0, maxRangeOverride) : (this._cullFogDist || 460.0);
+
+        // 1. Fog / max visibility range cutoff
+        if (distSq > maxDist * maxDist) return true;
+
+        // 2. View-frustum culling (skip soldiers behind camera or outside viewport!)
+        const vp = this._cullVpMat;
+        if (vp) {
+            const tx = wx, ty = wy + 1.0, tz = -wz;
+            const clipW = vp[3] * tx + vp[7] * ty + vp[11] * tz + vp[15];
+            if (clipW < -2.4) {
+                return distSq > 256.0; // Keep close (<16m) shadow casters behind camera
+            }
+            if (clipW > 0.25) {
+                const clipX = vp[0] * tx + vp[4] * ty + vp[8] * tz + vp[12];
+                const clipY = vp[1] * tx + vp[5] * ty + vp[9] * tz + vp[13];
+                const lim = clipW * 1.24;
+                if (clipX < -lim || clipX > lim || clipY < -lim || clipY > lim) {
+                    return distSq > 196.0;
+                }
+            }
+        }
+
+        // 3. Terrain hill/ridge occlusion (5-step heightmap raymarch beyond 18m)
+        if (distSq > 324.0 && typeof heightmap !== "undefined" && heightmap && heightmap.initialized) {
+            const targetY = wy + 2.1;
+            const dY = targetY - camY;
+            for (let s = 1; s <= 5; s++) {
+                const u = 0.16 + s * 0.135; // 0.295 .. 0.835
+                const sx = camX + dx * u;
+                const sz = camZ + dz * u;
+                const rayY = camY + dY * u;
+                if (heightmap.getHeightFromCoords(sx, sz) > rayY + 1.8) {
+                    return true;
+                }
+            }
+        }
+
+        // 4. Building / house occlusion (cached per entity for 110ms, checks both chest & head so window/parapet peeks stay visible!)
+        if (distSq > 400.0 && typeof buildingHeightmap !== "undefined" && buildingHeightmap && buildingHeightmap.initialized && typeof buildingHeightmap.hasBuildingLOS === "function") {
+            const nowMs = this._cullNowMs || 0;
+            const c = ent._bldgOccCache;
+            const needRefresh = !c ||
+                (nowMs - c.t > 110.0) ||
+                Math.abs(camX - c.cx) + Math.abs(camZ - c.cz) > 2.2 ||
+                Math.abs(wx - c.ex) + Math.abs(wz - c.ez) > 1.8;
+            if (needRefresh) {
+                const chestOk = buildingHeightmap.hasBuildingLOS(camX, camY, camZ, wx, wy + 1.15, wz, 0.0);
+                const headOk = chestOk || buildingHeightmap.hasBuildingLOS(camX, camY, camZ, wx, wy + 1.95, wz, 0.0);
+                ent._bldgOccCache = { t: nowMs, cx: camX, cz: camZ, ex: wx, ez: wz, occ: !headOk };
+            }
+            if (ent._bldgOccCache && ent._bldgOccCache.occ) return true;
+        }
+
+        return false;
+    }
+
     _updateVehicleAnimState(v, activeMesh, pose, dt) {
-        const isPlaying = (typeof IsPlaying !== "undefined") ? !!IsPlaying : true;
-        const stepDt = isPlaying ? dt : 0.0;
+        const playingNow = (typeof isPlaying !== "undefined") ? !!isPlaying : false;
+        const curDemoSec = this._getContinuousPlaybackTimeSec();
+        let stepDt = 0.0;
+        if (v._animLastDemoSec != null) {
+            const rawDemoDt = curDemoSec - v._animLastDemoSec;
+            if (playingNow && rawDemoDt > 0.0) {
+                stepDt = Math.min(0.25, rawDemoDt);
+            } else if (!playingNow && Math.abs(rawDemoDt) > 1e-4 && Math.abs(rawDemoDt) < 1.0) {
+                // Allow manual timeline scrubbing while paused to step wheel/rotor phase naturally
+                stepDt = rawDemoDt;
+            }
+        }
+        v._animLastDemoSec = curDemoSec;
+        const absStepDt = Math.abs(stepDt);
+
         const curX = pose.x != null ? pose.x : ((typeof v.getX === "function") ? v.getX() : (v.X || 0));
         const curY = pose.y != null ? pose.y : ((typeof v.getY === "function") ? v.getY() : (v.Y || 0));
         const curZ = pose.z != null ? pose.z : ((typeof v.getZ === "function") ? v.getZ() : (v.Z || 0));
@@ -2300,25 +2775,27 @@ class Entities3dRenderer extends Initializable {
 
         let signedFwdVel = 0.0;
         let horizSpeed = 0.0;
-        if (v._animPrevX != null && stepDt > 0.0005) {
+        if (v._animPrevX != null && absStepDt > 0.0005) {
             const dx = curX - v._animPrevX;
             const dz = curZ - v._animPrevZ;
             const dist = Math.hypot(dx, dz);
             if (dist < 140.0) {
-                horizSpeed = dist / stepDt;
+                horizSpeed = dist / absStepDt;
                 const hRad = (pose.rotDeg || 0) * Math.PI / 180.0;
                 const fwdX = Math.sin(hRad);
                 const fwdZ = Math.cos(hRad);
                 signedFwdVel = (dx * fwdX + dz * fwdZ) / stepDt;
             }
         }
-        v._animPrevX = curX;
-        v._animPrevZ = curZ;
+        if (absStepDt > 0.0005 || v._animPrevX == null) {
+            v._animPrevX = curX;
+            v._animPrevZ = curZ;
+        }
         if (v._animSpeed == null) v._animSpeed = horizSpeed;
-        else v._animSpeed += (horizSpeed - v._animSpeed) * Math.min(1.0, dt * 8.0);
+        else if (absStepDt > 0.0) v._animSpeed += (horizSpeed - v._animSpeed) * Math.min(1.0, absStepDt * 8.0);
 
         if (v._wheelDist == null) v._wheelDist = 0.0;
-        if (stepDt > 0.0 && Math.abs(signedFwdVel) > 0.05 && Math.abs(signedFwdVel) < 85.0) {
+        if (absStepDt > 0.0 && Math.abs(signedFwdVel) > 0.05 && Math.abs(signedFwdVel) < 85.0) {
             v._wheelDist += signedFwdVel * stepDt;
         }
 
@@ -2326,13 +2803,15 @@ class Entities3dRenderer extends Initializable {
         const rotorActive = (agl > 1.2 || hasCrew || v._animSpeed > 1.5);
         if (v._rotorRpm == null) v._rotorRpm = rotorActive ? 1.0 : 0.0;
         const targetRpm = rotorActive ? 1.0 : 0.0;
-        v._rotorRpm += (targetRpm - v._rotorRpm) * Math.min(1.0, dt * (rotorActive ? 1.6 : 0.8));
+        if (absStepDt > 0.0) {
+            v._rotorRpm += (targetRpm - v._rotorRpm) * Math.min(1.0, absStepDt * (rotorActive ? 1.6 : 0.8));
+        }
 
         if (v._rotorAngle == null) v._rotorAngle = 0.0;
         if (v._tailRotorAngle == null) v._tailRotorAngle = 0.0;
-        if (stepDt > 0.0 && v._rotorRpm > 0.01) {
-            v._rotorAngle = (v._rotorAngle + stepDt * 22.0 * v._rotorRpm) % (Math.PI * 2.0);
-            v._tailRotorAngle = (v._tailRotorAngle + stepDt * 38.0 * v._rotorRpm) % (Math.PI * 2.0);
+        if (absStepDt > 0.0 && v._rotorRpm > 0.01) {
+            v._rotorAngle = ((v._rotorAngle + stepDt * 22.0 * v._rotorRpm) % (Math.PI * 2.0) + Math.PI * 2.0) % (Math.PI * 2.0);
+            v._tailRotorAngle = ((v._tailRotorAngle + stepDt * 38.0 * v._rotorRpm) % (Math.PI * 2.0) + Math.PI * 2.0) % (Math.PI * 2.0);
         }
 
         return {
@@ -2363,8 +2842,16 @@ class Entities3dRenderer extends Initializable {
             uniform float uTime;
             uniform float uPower;
             uniform float uSeed;
+            uniform sampler2D uSceneDepth;
+            uniform int uHasSceneDepth;
+            uniform vec2 uViewportSize;
             out vec4 fragColor;
             void main() {
+                if (uHasSceneDepth == 1) {
+                    vec2 sUv = gl_FragCoord.xy / max(vec2(1.0), uViewportSize);
+                    float sceneD = texture(uSceneDepth, sUv).r;
+                    if (gl_FragCoord.z > sceneD) discard;
+                }
                 float t = clamp(vUv.y, 0.0, 1.0); // 0 = nozzle exit, 1 = tail tip
                 float flicker = 0.88 + 0.12 * sin(uTime * 52.0 + uSeed * 17.0 + t * 9.0);
                 // Authentic PR e_jetexhaust_AB_s palette: hot white-yellow core -> plasma blue -> amber/orange tail
@@ -2400,6 +2887,9 @@ class Entities3dRenderer extends Initializable {
         this._abUTime = gl.getUniformLocation(prog, "uTime");
         this._abUPower = gl.getUniformLocation(prog, "uPower");
         this._abUSeed = gl.getUniformLocation(prog, "uSeed");
+        this._abUSceneDepth = gl.getUniformLocation(prog, "uSceneDepth");
+        this._abUHasSceneDepth = gl.getUniformLocation(prog, "uHasSceneDepth");
+        this._abUViewportSize = gl.getUniformLocation(prog, "uViewportSize");
 
         // Build tapered 12-sided unit cone pointing along +Z (0..1)
         const segs = 12;
@@ -2443,8 +2933,8 @@ class Entities3dRenderer extends Initializable {
         if (!this.initialized || !this._afterburnerQueue || this._afterburnerQueue.length === 0) return;
         const viewMatrix = renderer3d.getCurrentViewMatrix();
         const projectionMatrix = renderer3d.getCurrentProjectionMatrix();
-        const nowSec = ((typeof performance !== "undefined" && typeof performance.now === "function") ? performance.now() : Date.now()) * 0.001;
-        this._drawAfterburners(viewMatrix, projectionMatrix, nowSec);
+        const demoSec = this._getContinuousPlaybackTimeSec();
+        this._drawAfterburners(viewMatrix, projectionMatrix, demoSec);
     }
 
     _drawAfterburners(viewMatrix, projectionMatrix, timeSec) {
@@ -2456,10 +2946,26 @@ class Entities3dRenderer extends Initializable {
         gl.uniformMatrix4fv(this._abUP, false, projectionMatrix);
         gl.uniform1f(this._abUTime, timeSec);
 
+        const hasDepth = (renderer3d && renderer3d.sceneDepthTex) ? 1 : 0;
+        if (this._abUHasSceneDepth !== null) gl.uniform1i(this._abUHasSceneDepth, hasDepth);
+        if (this._abUViewportSize !== null && renderer3d && renderer3d.canvas) {
+            gl.uniform2f(this._abUViewportSize, renderer3d.canvas.width, renderer3d.canvas.height);
+        }
+        if (hasDepth === 1 && this._abUSceneDepth !== null) {
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, renderer3d.sceneDepthTex);
+            gl.uniform1i(this._abUSceneDepth, 0);
+        }
+
         gl.bindVertexArray(this._abVao);
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-        gl.disable(gl.DEPTH_TEST);
+        if (hasDepth === 1) {
+            gl.disable(gl.DEPTH_TEST);
+        } else {
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthFunc(gl.LEQUAL);
+        }
         gl.depthMask(false);
         gl.disable(gl.CULL_FACE);
 
@@ -2713,9 +3219,8 @@ class Entities3dRenderer extends Initializable {
         this._modularActiveFetches++;
         this.pendingModularFetches.add(modKey);
         try {
-            const resp = await fetch(`models_3d/modular/${modKey}.json?v=1.2_mod_helmet`);
+            const resp = await fetch(`models_3d/modular/${modKey}.bin?v=2.0_rtsk_bin`);
             if (!resp.ok) {
-                // Only permanently blacklist truly missing assets (404/410); allow retry on transient 5xx/server busy
                 if (resp.status === 404 || resp.status === 410) {
                     this.failedModularModels.add(modKey);
                 } else {
@@ -2723,54 +3228,129 @@ class Entities3dRenderer extends Initializable {
                 }
                 return;
             }
-            const data = await resp.json();
+            const buf = await resp.arrayBuffer();
             const gl = (typeof renderer3d !== "undefined") ? renderer3d.gl : null;
-            if (!data || !data.v || !data.i || !gl) {
+            if (!buf || buf.byteLength < 24 || !gl) {
                 this.failedModularModels.add(modKey);
                 return;
             }
 
-            const vBuf = gl.createBuffer();
-            gl.bindBuffer(gl.ARRAY_BUFFER, vBuf);
-            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data.v), gl.STATIC_DRAW);
+            const dv = new DataView(buf);
+            const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+            const idxTypeFlag = dv.getUint16(6, true);
+            const vertCount = dv.getUint32(8, true);
+            const indexCount = dv.getUint32(12, true);
+            const posScale = dv.getFloat32(16, true);
+            const uvScale = dv.getFloat32(20, true);
 
-            const iBuf = gl.createBuffer();
-            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, iBuf);
-            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(data.i), gl.STATIC_DRAW);
+            if (magic === "RTSK") {
+                // 28-byte/vertex GPU-skinned mesh (`b_<gid>.bin` or `k_<kid>.bin`)
+                const vByteLen = vertCount * 28;
+                const iByteLen = indexCount * (idxTypeFlag === 0 ? 2 : 4);
+                if (buf.byteLength < 24 + vByteLen + iByteLen) {
+                    this.failedModularModels.add(modKey);
+                    return;
+                }
+                const vBuf = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, vBuf);
+                gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(buf, 24, vByteLen), gl.STATIC_DRAW);
 
-            let uvBuf = null;
-            if (data.uv && data.uv.length > 0) {
-                uvBuf = gl.createBuffer();
+                const iBuf = gl.createBuffer();
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, iBuf);
+                gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(buf, 24 + vByteLen, iByteLen), gl.STATIC_DRAW);
+
+                this.modularMeshCache[modKey] = {
+                    modelKey: null,
+                    isSkinned: true,
+                    isMultiPart: false,
+                    vertexBuffer: vBuf,
+                    indexBuffer: iBuf,
+                    indexCount: indexCount,
+                    indexType: (idxTypeFlag === 0) ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT,
+                    vertexCount: vertCount,
+                    posScale: posScale,
+                    uvScale: uvScale,
+                    groundOffset: 0.0,
+                    preserveOrigin: true,
+                    texReady: false,
+                    hasTex: true
+                };
+            } else if (magic === "RTWP") {
+                // 16-byte/vertex compact rigid 3P weapon (`w_<weap>.bin`) -> unpacks to standard rigid VBO
+                const vByteLen = vertCount * 16;
+                const iByteLen = indexCount * (idxTypeFlag === 0 ? 2 : 4);
+                if (buf.byteLength < 24 + vByteLen + iByteLen) {
+                    this.failedModularModels.add(modKey);
+                    return;
+                }
+                const vFloat = new Float32Array(vertCount * 6);
+                const uvFloat = new Float32Array(vertCount * 2);
+                const inv127 = 1.0 / 127.0;
+                let minZ = Infinity, maxZ = -Infinity;
+                for (let k = 0; k < vertCount; k++) {
+                    const off = 24 + k * 16;
+                    const px = dv.getInt16(off, true) * posScale;
+                    const py = dv.getInt16(off + 2, true) * posScale;
+                    const pz = dv.getInt16(off + 4, true) * posScale;
+                    const nx = dv.getInt8(off + 8) * inv127;
+                    const ny = dv.getInt8(off + 9) * inv127;
+                    const nz = dv.getInt8(off + 10) * inv127;
+                    vFloat[k * 6]     = px;
+                    vFloat[k * 6 + 1] = py;
+                    vFloat[k * 6 + 2] = pz;
+                    vFloat[k * 6 + 3] = nx;
+                    vFloat[k * 6 + 4] = ny;
+                    vFloat[k * 6 + 5] = nz;
+                    uvFloat[k * 2]     = dv.getInt16(off + 12, true) * uvScale;
+                    uvFloat[k * 2 + 1] = dv.getInt16(off + 14, true) * uvScale;
+                    if (pz < minZ) minZ = pz;
+                    if (pz > maxZ) maxZ = pz;
+                }
+
+                const idxOut = new Uint32Array(indexCount);
+                const iBase = 24 + vByteLen;
+                if (idxTypeFlag === 0) {
+                    for (let m = 0; m < indexCount; m++) idxOut[m] = dv.getUint16(iBase + m * 2, true);
+                } else {
+                    for (let m = 0; m < indexCount; m++) idxOut[m] = dv.getUint32(iBase + m * 4, true);
+                }
+
+                const vBuf = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, vBuf);
+                gl.bufferData(gl.ARRAY_BUFFER, vFloat, gl.STATIC_DRAW);
+
+                const iBuf = gl.createBuffer();
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, iBuf);
+                gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idxOut, gl.STATIC_DRAW);
+
+                const uvBuf = gl.createBuffer();
                 gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf);
-                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data.uv), gl.STATIC_DRAW);
+                gl.bufferData(gl.ARRAY_BUFFER, uvFloat, gl.STATIC_DRAW);
+
+                this.modularMeshCache[modKey] = {
+                    modelKey: null,
+                    isSkinned: false,
+                    isMultiPart: false,
+                    vertexBuffer: vBuf,
+                    indexBuffer: iBuf,
+                    uvBuffer: uvBuf,
+                    indexCount: indexCount,
+                    vertexCount: vertCount,
+                    groundOffset: 0.0,
+                    preserveOrigin: true,
+                    minZ: isFinite(minZ) ? minZ : -0.3,
+                    maxZ: isFinite(maxZ) ? maxZ : 0.3,
+                    texReady: false,
+                    hasTex: true
+                };
+            } else {
+                this.failedModularModels.add(modKey);
+                return;
             }
 
-            let minZ = Infinity, maxZ = -Infinity;
-            for (let k = 2; k < data.v.length; k += 6) {
-                const vz = data.v[k];
-                if (vz < minZ) minZ = vz;
-                if (vz > maxZ) maxZ = vz;
-            }
-
-            this.modularMeshCache[modKey] = {
-                modelKey: null, // Managed via modular texture override
-                isMultiPart: false,
-                vertexBuffer: vBuf,
-                indexBuffer: iBuf,
-                uvBuffer: uvBuf,
-                indexCount: data.i.length,
-                vertexCount: Math.floor(data.v.length / 6),
-                groundOffset: 0.0,
-                preserveOrigin: true,
-                minZ: isFinite(minZ) ? minZ : -0.3,
-                maxZ: isFinite(maxZ) ? maxZ : 0.3,
-                texReady: false,
-                hasTex: true
-            };
             delete this._modularRetryAfter[modKey];
             if (typeof requestUpdate === "function") requestUpdate();
         } catch (err) {
-            // Never permanently blacklist on transient ERR_CONNECTION_REFUSED / network drop!
             this._modularRetryAfter[modKey] = performance.now() + 1200;
         } finally {
             this.pendingModularFetches.delete(modKey);
@@ -2812,7 +3392,7 @@ class Entities3dRenderer extends Initializable {
         const kitLow = (player.kit || "").toLowerCase().trim();
         let wgeom = null;
 
-        // 1. Direct projectile template match (strip _projectile/_proj/_rocket/_missile suffixes)
+        // 1. Direct projectile / kill-weapon template match (strip _projectile/_proj/_rocket/_missile suffixes)
         if (act.n) {
             if (weapons[act.n]) {
                 wgeom = act.n;
@@ -2820,6 +3400,27 @@ class Entities3dRenderer extends Initializable {
                 const stripped = act.n.replace(/(?:_projectile|_proj|_rocket|_missile|_warhead|_heat|_he|_tandem|_frag|_smoke)+$/g, "");
                 if (stripped && weapons[stripped]) {
                     wgeom = stripped;
+                } else if (act.t === "pistol") {
+                    if (/makarov|pmm/.test(act.n) && weapons.rupis_makarov) wgeom = "rupis_makarov";
+                    else if (/tt33|tokarev/.test(act.n) && weapons.rupis_tt33) wgeom = "rupis_tt33";
+                    else if (/glock/.test(act.n) && weapons.gbpis_glock17) wgeom = "gbpis_glock17";
+                    else if (/qsz/.test(act.n) && weapons.chpis_qsz92) wgeom = "chpis_qsz92";
+                    else if (/1911/.test(act.n) && weapons.uspis_colt1911) wgeom = "uspis_colt1911";
+                    else if (/p226|sig/.test(act.n) && weapons.uspis_p226) wgeom = "uspis_p226";
+                    else if (/browning|hipower/.test(act.n) && weapons.insrg_browninghipower) wgeom = "insrg_browninghipower";
+                    else if (/m9|92fs|beretta/.test(act.n) && weapons.uspis_92fs) wgeom = "uspis_92fs";
+                } else if (act.t === "knife") {
+                    if (/kabar/.test(act.n) && weapons.kni_kabar) wgeom = "kni_kabar";
+                    else if (/ak74/.test(act.n) && weapons.kni_ak74mbayonet) wgeom = "kni_ak74mbayonet";
+                    else if (/ak47/.test(act.n) && weapons.kni_ak47bayonet) wgeom = "kni_ak47bayonet";
+                    else if (/km2000/.test(act.n) && weapons.gerkni_km2000) wgeom = "gerkni_km2000";
+                } else if (act.t === "shotgun") {
+                    if (/m1014|benelli/.test(act.n) && weapons.ussht_m1014) wgeom = "ussht_m1014";
+                    else if (/590|mossberg/.test(act.n) && weapons.ussht_mossberg590) wgeom = "ussht_mossberg590";
+                    else if (/saiga/.test(act.n) && weapons.rusht_saiga12) wgeom = "rusht_saiga12";
+                    else if (/l128/.test(act.n) && weapons.gbsht_l128a1) wgeom = "gbsht_l128a1";
+                    else if (/m79/.test(act.n) && weapons.insrg_m79) wgeom = "insrg_m79";
+                    else if (/870|remington/.test(act.n) && weapons.ussht_remington870) wgeom = "ussht_remington870";
                 }
             }
         }
@@ -2843,8 +3444,26 @@ class Entities3dRenderer extends Initializable {
         if (!wgeom) return null;
 
         let grip = act.g || "item_hold";
+        // Resolve exact launcher grip family (rpg7, m72, aa, launcher) so prone/stand hands match the exact tube!
+        if (act.t === "launcher") {
+            const kitEntry = (db.kitMap && db.kitMap[kitLow]) ? db.kitMap[kitLow] : null;
+            if (kitEntry && kitEntry[6] != null && db.grips && db.grips[kitEntry[6]]) {
+                grip = db.grips[kitEntry[6]];
+            } else {
+                const wl = wgeom.toLowerCase();
+                if (wl.includes("stinger") || wl.includes("igla") || wl.includes("sa7") || wl.includes("strela") || wl.includes("fm92")) grip = "aa";
+                else if (wl.includes("m72") || wl.includes("rpg26") || wl.includes("m136") || wl.includes("pf89")) grip = "m72";
+                else if (wl.includes("rpg7") || wl.includes("rpg29") || wl.includes("pf98") || wl.includes("pzf")) grip = "rpg7";
+                else grip = "launcher";
+            }
+        }
         if (db.weaponMats && !db.weaponMats[grip]) {
             grip = db.weaponMats["item_hold"] ? "item_hold" : "rifle";
+        }
+
+        // Once a thrown grenade or grappling hook leaves the hand (`curTime > act.ev`), hide the mesh in hand during follow-through!
+        if ((act.t === "frag" || act.t === "smoke" || act.t === "grapplinghook") && act.ev != null && curTime > act.ev + 0.04) {
+            return { weaponGeom: null, grip: grip, hideWeaponKeepGrip: true };
         }
 
         return { weaponGeom: wgeom, grip: grip };
@@ -2859,7 +3478,7 @@ class Entities3dRenderer extends Initializable {
         const ov = !isDead ? this.getPlayerActiveWeaponOverride(player) : null;
 
         // Per-player memoization (avoids string/object allocations every frame for 100+ soldiers)
-        const memoKey = `${kitLow}|${player.spawnSoldierBody || ""}|${pose}|${isDead ? 1 : 0}|${camoSuffix}|${ov ? (ov.weaponGeom + ":" + ov.grip) : ""}`;
+        const memoKey = `${kitLow}|${player.spawnSoldierBody || ""}|${pose}|${isDead ? 1 : 0}|${camoSuffix}|${ov ? ((ov.weaponGeom || "none") + ":" + ov.grip) : ""}`;
         if (player.ns_modLayerKey === memoKey && player.ns_modLayers) {
             return player.ns_modLayers;
         }
@@ -2917,7 +3536,7 @@ class Entities3dRenderer extends Initializable {
             gripName = "unarmed";
         }
 
-        if (!weapGeom) {
+        if (!weapGeom && !(ov && ov.hideWeaponKeepGrip)) {
             gripName = "unarmed";
         }
 
@@ -2933,30 +3552,32 @@ class Entities3dRenderer extends Initializable {
         if (!bodyEntry) return null;
 
         const bodyTex = (camoSuffix && bodyEntry.c && bodyEntry.c[camoSuffix]) ? bodyEntry.c[camoSuffix] : bodyEntry.t;
-        const bodyKey = `b_${bodyEntry.g}_${gripName}_${pose}`;
+        const bodyKey = `b_${bodyEntry.g}`;
 
-        // 3. Resolve Kit Gear mesh & camo texture
+        // 3. Resolve Kit Gear mesh & camo texture (omitted on dead soldiers per PR rules!)
         let kitKey = null, kitTex = null, kitWrap = 0;
-        if (kitPairKey && db.kits && db.kits[kitPairKey]) {
+        if (!isDead && kitPairKey && db.kits && db.kits[kitPairKey]) {
             const ke = db.kits[kitPairKey];
-            kitKey = `k_${ke.g}_${pose}`;
+            kitKey = `k_${ke.g}`;
             kitTex = (camoSuffix && ke.c && ke.c[camoSuffix]) ? ke.c[camoSuffix] : ke.t;
             kitWrap = ke.w || 0;
         }
 
-        // 4. Resolve Rigid 3P Weapon mesh & bone matrix
+        // 4. Resolve Rigid 3P Weapon mesh & fallback static bone matrix
         let weapKey = null, weapTex = null, weapWrap = 0, weapMat = null;
-        if (weapGeom && db.weapons && db.weapons[weapGeom] && db.weaponMats && db.weaponMats[gripName] && db.weaponMats[gripName][pose]) {
+        if (!isDead && weapGeom && db.weapons && db.weapons[weapGeom]) {
             const we = db.weapons[weapGeom];
             weapKey = `w_${weapGeom}`;
             weapTex = we.t;
             weapWrap = we.w || 0;
-            weapMat = db.weaponMats[gripName][pose];
+            if (db.weaponMats && db.weaponMats[gripName] && db.weaponMats[gripName][pose]) {
+                weapMat = db.weaponMats[gripName][pose];
+            }
         }
 
         const res = {
             bodyKey, bodyTex, bodyWrap: bodyEntry.w || 0,
-            fallbackBodyKey: `b_${bodyEntry.g}_rifle_${pose}`,
+            gripName,
             isPredictive: !!ov,
             kitKey, kitTex, kitWrap,
             weapKey, weapTex, weapWrap, weapMat
@@ -2966,54 +3587,203 @@ class Entities3dRenderer extends Initializable {
         return res;
     }
 
-    renderModularSoldier(player, stance, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, allowTex, allowXray, skipColorPass, isDead = false) {
+    renderModularSoldier(player, stance, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, allowTex, allowXray, skipColorPass, isDead = false, animCtx = null) {
         const layers = this.resolveModularSoldierLayers(player, stance, isDead);
         if (!layers) return false;
 
         const hiPri = !!layers.isPredictive;
-        let bodyMesh = this.modularMeshCache[layers.bodyKey];
+        const bodyMesh = this.modularMeshCache[layers.bodyKey];
         if (!bodyMesh) {
             this.fetchModularMeshAsync(layers.bodyKey, hiPri);
             if (layers.kitKey && !this.modularMeshCache[layers.kitKey]) this.fetchModularMeshAsync(layers.kitKey, hiPri);
             if (layers.weapKey && !this.modularMeshCache[layers.weapKey]) this.fetchModularMeshAsync(layers.weapKey, hiPri);
-            // Keep already-cached same-stance modular body while new grip arms download (prevents weaponless fallback on crouch/prone!)
-            bodyMesh = (layers.fallbackBodyKey && layers.fallbackBodyKey !== layers.bodyKey)
-                ? this.modularMeshCache[layers.fallbackBodyKey]
-                : null;
-            if (!bodyMesh) return false;
+            return false;
         }
 
-        const wantTex = allowTex && (typeof options_FactionTextures !== "undefined" ? options_FactionTextures : false);
+        const gl = renderer3d.gl;
+        if (!gl) return false;
+        const animator = (typeof window !== "undefined") ? window.soldierAnimator : null;
+        if (!animator || !animator.ready) {
+            if (animator) animator.ensureLoaded();
+            return false;
+        }
 
-        // Layer 1: Soldier Body / Uniform / Face / Map Camo
+        let boneSlot = -1;
+        let dynWeapMat = layers.weapMat;
+        if (animCtx && typeof animCtx.preSolvedSlot === "number") {
+            boneSlot = animCtx.preSolvedSlot;
+        } else if (animCtx && animCtx.preEvalRes) {
+            const evalRes = animCtx.preEvalRes;
+            boneSlot = evalRes.slot;
+            if (evalRes.weaponMat) dynWeapMat = evalRes.weaponMat;
+            if (evalRes.headLocal) {
+                const hw = vec3.transformMat4(vec3.create(), evalRes.headLocal, modelMatrix);
+                player._fpvHeadWorld = [hw[0], hw[1], hw[2]];
+                player._fpvHeadStamp = (typeof renderer3d !== "undefined" && renderer3d) ? (renderer3d._renderFrameStamp || 0) : 0;
+            }
+        } else {
+            const curTimeSec = this._getContinuousPlaybackTimeSec();
+            const px = (animCtx && animCtx.x !== undefined) ? animCtx.x : ((typeof player.getX === "function") ? player.getX() : (player.X || 0));
+            const py = (animCtx && animCtx.y !== undefined) ? animCtx.y : ((typeof player.getY === "function") ? player.getY() : (player.Y || 0));
+            const pz = (animCtx && animCtx.z !== undefined) ? animCtx.z : ((typeof player.getZ === "function") ? player.getZ() : (player.Z || 0));
+            const fy = (animCtx && animCtx.floorY !== undefined) ? animCtx.floorY : py;
+            const rot = (animCtx && animCtx.rotDeg !== undefined) ? animCtx.rotDeg : ((typeof player.getRotation === "function") ? player.getRotation() : (player.rotation || 0));
+            const hideHead = !!(animCtx && animCtx.hideHeadFor1PV);
+            const camDist = (animCtx && animCtx.camDist != null) ? animCtx.camDist : Math.hypot(px - (this._cullCamMapX || 0), (fy + 1.0) - (this._cullCamMapY || 0), pz - (this._cullCamMapZ || 0));
+            const evalRes = animator.evaluateLiveSoldier(player, stance, layers.gripName || "rifle", curTimeSec, px, py, pz, fy, rot, gl, hideHead, camDist);
+            if (!evalRes) return false;
+            boneSlot = evalRes.slot;
+            if (evalRes.weaponMat) dynWeapMat = evalRes.weaponMat;
+            if (evalRes.headLocal) {
+                const hw = vec3.transformMat4(vec3.create(), evalRes.headLocal, modelMatrix);
+                player._fpvHeadWorld = [hw[0], hw[1], hw[2]];
+                player._fpvHeadStamp = (typeof renderer3d !== "undefined" && renderer3d) ? (renderer3d._renderFrameStamp || 0) : 0;
+            }
+        }
+
+        // Zoom-aware texture & sub-mesh LOD for soldiers (zooming in restores full textures, kit, weapon & animations!)
+        const sCamDist = (animCtx && animCtx.camDist != null) ? animCtx.camDist : ((animCtx && animCtx.x != null)
+            ? Math.hypot(animCtx.x - (this._cullCamMapX || 0), ((animCtx.floorY || 0) + 1.0) - (this._cullCamMapY || 0), animCtx.z - (this._cullCamMapZ || 0))
+            : 0.0);
+        const sEffDist = sCamDist / (this._cullZoomScale || 1.0);
+        const isHero = !!(isSelected || (animCtx && animCtx.hideHeadFor1PV));
+        const wantTex = allowTex && (isHero || sEffDist < 220.0) &&
+            (typeof options_FactionTextures !== "undefined" ? options_FactionTextures : false);
+
+        // Layer 1: Skinned Soldier Body / Uniform / Face / Map Camo — matte cloth/skin (ZERO waxy shine!)
+        if (gl && this.uMaterialSpec !== null) gl.uniform1f(this.uMaterialSpec, 0.0);
         const bodyGlTex = wantTex ? this._getOrLoadModularTex(layers.bodyTex, layers.bodyWrap) : null;
-        this.renderSingleMesh(bodyMesh, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, 0.0, allowTex, allowXray, skipColorPass, bodyGlTex);
+        this.renderSkinnedMesh(bodyMesh, boneSlot, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, allowTex, allowXray, skipColorPass, bodyGlTex);
 
-        // Layer 2: Kit Gear (Helmet / Vest / Backpack — omitted when unarmed/civilian/no kit)
-        if (layers.kitKey) {
+        // Layer 2: Skinned Kit Gear (Helmet / Vest / Backpack) — keep up to 85m effective distance (and when zoomed in!)
+        if (layers.kitKey && (isHero || sEffDist < 85.0)) {
             const kitMesh = this.modularMeshCache[layers.kitKey];
             if (kitMesh) {
                 const kitGlTex = wantTex ? this._getOrLoadModularTex(layers.kitTex, layers.kitWrap) : null;
-                this.renderSingleMesh(kitMesh, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, 0.0, allowTex, allowXray, skipColorPass, kitGlTex);
+                this.renderSkinnedMesh(kitMesh, boneSlot, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, allowTex, allowXray, skipColorPass, kitGlTex);
             } else {
                 this.fetchModularMeshAsync(layers.kitKey, hiPri);
             }
         }
 
-        // Layer 3: Real 3P Weapon rigidly attached to mesh1 bone matrix for (grip, pose)
-        if (layers.weapKey && layers.weapMat) {
+        // Layer 3: Real 3P Weapon rigidly attached to live `mesh1` bone matrix! — keep up to 115m effective distance
+        if (layers.weapKey && dynWeapMat && (isHero || sEffDist < 115.0)) {
             const weapMesh = this.modularMeshCache[layers.weapKey];
             if (weapMesh) {
+                if (gl && this.uMaterialSpec !== null) gl.uniform1f(this.uMaterialSpec, 0.40);
                 const weapMatrix = mat4.create();
-                mat4.multiply(weapMatrix, modelMatrix, layers.weapMat);
+                mat4.multiply(weapMatrix, modelMatrix, dynWeapMat);
                 const weapGlTex = wantTex ? this._getOrLoadModularTex(layers.weapTex, layers.weapWrap) : null;
                 this.renderSingleMesh(weapMesh, weapMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, 0.0, allowTex, allowXray, skipColorPass, weapGlTex);
             } else {
                 this.fetchModularMeshAsync(layers.weapKey, hiPri);
             }
         }
+        if (gl && this.uMaterialSpec !== null) gl.uniform1f(this.uMaterialSpec, 0.72);
 
         return true;
+    }
+
+    renderSkinnedMesh(gpuMesh, boneSlot, modelMatrix, viewMatrix, projectionMatrix, teamColor, isSelected, allowTexture, allowXray, skipColorPass, overrideGlTexture) {
+        const gl = renderer3d.gl;
+        if (!gl || !gpuMesh || !gpuMesh.vertexBuffer || !gpuMesh.indexBuffer || boneSlot < 0) return;
+
+        // Record skinned soldier for next shadow pass ONLY when close (<55m) — eliminates distant shadow-pass bottleneck!
+        if (!this._inXrayPass && this._shadowCasters && this._allowShadowThisDraw !== false) {
+            this._shadowCasters.push({
+                isSkinned: true,
+                boneSlot: boneSlot,
+                posScale: gpuMesh.posScale,
+                vBuf: gpuMesh.vertexBuffer,
+                iBuf: gpuMesh.indexBuffer,
+                iCount: gpuMesh.indexCount,
+                indexType: gpuMesh.indexType || gl.UNSIGNED_SHORT,
+                modelMatrix: modelMatrix
+            });
+        }
+
+        // Queue skinned soldier for occluded X-Ray pass
+        if (allowXray && this._xrayQueue && !this._inXrayPass) {
+            this._xrayQueue.push({
+                isSkinned: true,
+                boneSlot: boneSlot,
+                mesh: gpuMesh,
+                modelMatrix: modelMatrix,
+                teamColor: teamColor,
+                isSelected: isSelected
+            });
+        }
+
+        if (skipColorPass) return;
+
+        const wantTex = allowTexture && (typeof options_FactionTextures !== "undefined" ? options_FactionTextures : false);
+        const boundTex = wantTex ? overrideGlTexture : null;
+
+        gl.useProgram(this.program);
+        if (this.uUseSkinning !== null) gl.uniform1i(this.uUseSkinning, 1);
+        if (this.uBoneSlot !== null) gl.uniform1i(this.uBoneSlot, boneSlot);
+        if (this.uSkinScales !== null) gl.uniform2f(this.uSkinScales, gpuMesh.posScale, gpuMesh.uvScale);
+
+        if (window.soldierAnimator && window.soldierAnimator.boneTex) {
+            gl.activeTexture(gl.TEXTURE3);
+            gl.bindTexture(gl.TEXTURE_2D, window.soldierAnimator.boneTex);
+        }
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, gpuMesh.vertexBuffer);
+        gl.vertexAttribPointer(this.aVertexPosition, 3, gl.SHORT, false, 28, 0);
+        gl.enableVertexAttribArray(this.aVertexPosition);
+
+        if (this.aPos1 >= 0) {
+            gl.vertexAttribPointer(this.aPos1, 3, gl.SHORT, false, 28, 6);
+            gl.enableVertexAttribArray(this.aPos1);
+        }
+
+        gl.vertexAttribPointer(this.aVertexNormal, 3, gl.BYTE, true, 28, 12);
+        gl.enableVertexAttribArray(this.aVertexNormal);
+
+        if (this.aNorm1 >= 0) {
+            gl.vertexAttribPointer(this.aNorm1, 3, gl.BYTE, true, 28, 16);
+            gl.enableVertexAttribArray(this.aNorm1);
+        }
+
+        if (boundTex && this.aVertexUV >= 0) {
+            gl.vertexAttribPointer(this.aVertexUV, 2, gl.SHORT, false, 28, 20);
+            gl.enableVertexAttribArray(this.aVertexUV);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, boundTex);
+            if (this.uEntityTex !== null) gl.uniform1i(this.uEntityTex, 0);
+            if (this.uUseTexture !== null) gl.uniform1i(this.uUseTexture, 1);
+            if (this.uUvScroll !== null) gl.uniform4f(this.uUvScroll, 0.0, 0.0, 1.0, 0.0);
+        } else {
+            if (this.aVertexUV >= 0) {
+                gl.disableVertexAttribArray(this.aVertexUV);
+                gl.vertexAttrib2f(this.aVertexUV, 0.0, 0.0);
+            }
+            if (this.uUseTexture !== null) gl.uniform1i(this.uUseTexture, 0);
+            if (this.uUvScroll !== null) gl.uniform4f(this.uUvScroll, 0.0, 0.0, 1.0, 0.0);
+        }
+
+        if (this.aBoneData >= 0) {
+            gl.vertexAttribPointer(this.aBoneData, 4, gl.UNSIGNED_BYTE, false, 28, 24);
+            gl.enableVertexAttribArray(this.aBoneData);
+        }
+
+        gl.uniformMatrix4fv(this.uModelMatrix, false, modelMatrix);
+        gl.uniformMatrix4fv(this.uViewMatrix, false, viewMatrix);
+        gl.uniformMatrix4fv(this.uProjectionMatrix, false, projectionMatrix);
+        gl.uniform3fv(this.uTeamColor, teamColor);
+        if (this.uIsSelected) gl.uniform1f(this.uIsSelected, isSelected ? 1.0 : 0.0);
+        if (isSelected) this.hasSelection = true;
+
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gpuMesh.indexBuffer);
+        gl.drawElements(gl.TRIANGLES, gpuMesh.indexCount, gpuMesh.indexType || gl.UNSIGNED_SHORT, 0);
+
+        // Restore rigid-mesh state cleanly
+        if (this.aPos1 >= 0) gl.disableVertexAttribArray(this.aPos1);
+        if (this.aNorm1 >= 0) gl.disableVertexAttribArray(this.aNorm1);
+        if (this.aBoneData >= 0) gl.disableVertexAttribArray(this.aBoneData);
+        if (this.aVertexUV >= 0) gl.disableVertexAttribArray(this.aVertexUV);
+        if (this.uUseSkinning !== null) gl.uniform1i(this.uUseSkinning, 0);
     }
 
     getVehicleTurretRelYawRad(v, vehRotDeg) {
@@ -3088,22 +3858,62 @@ class Entities3dRenderer extends Initializable {
             });
         }
 
+        let targetWorldYawDeg = null;
         if (bestGunner) {
-            const gunnerRotDeg = (typeof bestGunner.getRotation === "function")
+            targetWorldYawDeg = (typeof bestGunner.getRotation === "function")
                 ? bestGunner.getRotation()
                 : (bestGunner.rotation || 0);
-            const targetRelRad = -((gunnerRotDeg - vehRotDeg) * Math.PI / 180.0);
+        }
+
+        // Smooth predictive turret yaw slew toward target / projectile launch direction (even without a kill!)
+        if (typeof window.getVehicleAimState === "function") {
+            const vx = (v._smoothX != null && !isNaN(v._smoothX)) ? v._smoothX : ((typeof v.getX === "function") ? v.getX() : v.X);
+            const vy = (v._smoothY != null && !isNaN(v._smoothY)) ? v._smoothY : ((typeof v.getY === "function") ? v.getY() : (v.Y || 0));
+            const vz = (v._smoothZ != null && !isNaN(v._smoothZ)) ? v._smoothZ : ((typeof v.getZ === "function") ? v.getZ() : v.Z);
+            const vAim = window.getVehicleAimState(v.id, this._getContinuousPlaybackTimeSec(), vx, (vy || 0) + 2.0, vz);
+            if (vAim && vAim.targetYawDeg != null && vAim.weight > 0.001) {
+                const baseYaw = (targetWorldYawDeg != null) ? targetWorldYawDeg : vehRotDeg;
+                const dYaw = ((vAim.targetYawDeg - baseYaw + 540) % 360) - 180;
+                targetWorldYawDeg = ((baseYaw + dYaw * vAim.weight) % 360 + 360) % 360;
+            }
+        }
+
+        if (targetWorldYawDeg != null) {
+            const targetRelRad = -((targetWorldYawDeg - vehRotDeg) * Math.PI / 180.0);
             if (v._turretRelYawRad == null || isNaN(v._turretRelYawRad)) {
                 v._turretRelYawRad = targetRelRad;
             } else {
-                // Shortest angular delta interpolation to avoid 360-degree wrap-around spin
+                // Shortest angular delta interpolation with heavy mechanical PR turret inertia
                 let diff = targetRelRad - v._turretRelYawRad;
                 diff = Math.atan2(Math.sin(diff), Math.cos(diff));
-                v._turretRelYawRad = v._turretRelYawRad + diff * 0.45;
+                v._turretRelYawRad = v._turretRelYawRad + diff * 0.12;
             }
         }
 
         return (v._turretRelYawRad != null && !isNaN(v._turretRelYawRad)) ? v._turretRelYawRad : 0.0;
+    }
+
+    getVehicleTurretPitchRad(v, posX, posY, posZ) {
+        if (!v) return 0.0;
+        let targetPitchRad = 0.0;
+        if (typeof window.getVehicleAimState === "function") {
+            const vx = (posX != null && !isNaN(posX)) ? posX : ((v._smoothX != null && !isNaN(v._smoothX)) ? v._smoothX : ((typeof v.getX === "function") ? v.getX() : v.X));
+            const vy = (posY != null && !isNaN(posY)) ? posY : (((v._smoothY != null && !isNaN(v._smoothY)) ? v._smoothY : ((typeof v.getY === "function") ? v.getY() : (v.Y || 0))) + 2.0);
+            const vz = (posZ != null && !isNaN(posZ)) ? posZ : ((v._smoothZ != null && !isNaN(v._smoothZ)) ? v._smoothZ : ((typeof v.getZ === "function") ? v.getZ() : v.Z));
+            const vAim = window.getVehicleAimState(v.id, this._getContinuousPlaybackTimeSec(), vx, vy, vz);
+            if (vAim) {
+                targetPitchRad = Math.max(-0.18, Math.min(0.42, vAim.pitchRad));
+            }
+        }
+        const stamp = (typeof renderer3d !== "undefined" && renderer3d) ? (renderer3d._renderFrameStamp || 0) : -1;
+        if (v._turretPitchRad == null || isNaN(v._turretPitchRad)) {
+            v._turretPitchRad = targetPitchRad;
+            v._turretPitchStamp = stamp;
+        } else if (v._turretPitchStamp !== stamp) {
+            v._turretPitchRad += (targetPitchRad - v._turretPitchRad) * 0.12;
+            v._turretPitchStamp = stamp;
+        }
+        return v._turretPitchRad;
     }
 
     _renderAnimParts(gpuMesh, modelMatrix, viewMatrix, projectionMatrix, teamColor, isSelected, allowTexture, allowXray, skipColorPass, overrideGlTexture, animState) {
@@ -3143,7 +3953,7 @@ class Entities3dRenderer extends Initializable {
         }
     }
 
-    renderSingleMesh(gpuMesh, modelMatrix, viewMatrix, projectionMatrix, teamColor, isSelected, turretRelYawRad = 0.0, allowTexture = true, allowXray = true, skipColorPass = false, overrideGlTexture = null, animState = null) {
+    renderSingleMesh(gpuMesh, modelMatrix, viewMatrix, projectionMatrix, teamColor, isSelected, turretRelYawRad = 0.0, allowTexture = true, allowXray = true, skipColorPass = false, overrideGlTexture = null, animState = null, turretPitchRad = 0.0) {
         const gl = renderer3d.gl;
         if (!gl || !gpuMesh) return;
 
@@ -3158,11 +3968,16 @@ class Entities3dRenderer extends Initializable {
             }
             if (gpuMesh.turret) {
                 let turretMatrix = modelMatrix;
-                if (Math.abs(turretRelYawRad) > 0.0005) {
+                if (Math.abs(turretRelYawRad) > 0.0005 || Math.abs(turretPitchRad) > 0.0005) {
                     const p = gpuMesh.turret.pivot || [0.0, 1.5, 0.0];
                     turretMatrix = mat4.clone(modelMatrix);
                     mat4.translate(turretMatrix, turretMatrix, p);
-                    mat4.rotateY(turretMatrix, turretMatrix, turretRelYawRad);
+                    if (Math.abs(turretRelYawRad) > 0.0005) {
+                        mat4.rotateY(turretMatrix, turretMatrix, turretRelYawRad);
+                    }
+                    if (Math.abs(turretPitchRad) > 0.0005) {
+                        mat4.rotateX(turretMatrix, turretMatrix, turretPitchRad);
+                    }
                     mat4.translate(turretMatrix, turretMatrix, [-p[0], -p[1], -p[2]]);
                 }
                 this.renderSingleMesh(gpuMesh.turret, turretMatrix, viewMatrix, projectionMatrix, teamColor, isSelected, 0.0, allowTexture, allowXray, skipColorPass, overrideGlTexture, null);
@@ -3185,8 +4000,8 @@ class Entities3dRenderer extends Initializable {
 
         if (!activeVBuf || !activeIBuf) return;
 
-        // Record leaf mesh for next shadow pass (reuses exact world/turret matrix)
-        if (!this._inXrayPass && this._shadowCasters) {
+        // Record leaf mesh for next shadow pass ONLY when within shadow LOD distance
+        if (!this._inXrayPass && this._shadowCasters && this._allowShadowThisDraw !== false) {
             this._shadowCasters.push({
                 vBuf: activeVBuf,
                 iBuf: activeIBuf,
@@ -3292,19 +4107,277 @@ class Entities3dRenderer extends Initializable {
 
         gl.useProgram(this.shadowProgram);
         gl.uniformMatrix4fv(this.sLightSpaceMatrix, false, lightViewProj);
+        if (this.sBoneTex !== null) gl.uniform1i(this.sBoneTex, 3);
+        const hasBoneTex = !!(typeof window !== "undefined" && window.soldierAnimator && window.soldierAnimator.boneTex);
+        if (hasBoneTex) {
+            gl.activeTexture(gl.TEXTURE3);
+            gl.bindTexture(gl.TEXTURE_2D, window.soldierAnimator.boneTex);
+        }
         gl.enableVertexAttribArray(this.sVertexPosition);
+
+        let curSkinned = false;
+        if (this.sUseSkinning !== null) gl.uniform1i(this.sUseSkinning, 0);
 
         for (let i = 0; i < this._shadowCasters.length; i++) {
             const c = this._shadowCasters[i];
             if (!c || !c.vBuf || !c.iBuf || !c.iCount) continue;
             gl.uniformMatrix4fv(this.sModelMatrix, false, c.modelMatrix);
             gl.bindBuffer(gl.ARRAY_BUFFER, c.vBuf);
-            gl.vertexAttribPointer(this.sVertexPosition, 3, gl.FLOAT, false, 24, 0);
+
+            if (c.isSkinned) {
+                if (!hasBoneTex) continue;
+                if (!curSkinned) {
+                    if (this.sUseSkinning !== null) gl.uniform1i(this.sUseSkinning, 1);
+                    if (this.sPos1 >= 0) gl.enableVertexAttribArray(this.sPos1);
+                    if (this.sBoneData >= 0) gl.enableVertexAttribArray(this.sBoneData);
+                    curSkinned = true;
+                }
+                if (this.sBoneSlot !== null) gl.uniform1i(this.sBoneSlot, c.boneSlot);
+                if (this.sSkinPosScale !== null) gl.uniform1f(this.sSkinPosScale, c.posScale);
+                gl.vertexAttribPointer(this.sVertexPosition, 3, gl.SHORT, false, 28, 0);
+                if (this.sPos1 >= 0) gl.vertexAttribPointer(this.sPos1, 3, gl.SHORT, false, 28, 6);
+                if (this.sBoneData >= 0) gl.vertexAttribPointer(this.sBoneData, 4, gl.UNSIGNED_BYTE, false, 28, 24);
+            } else {
+                if (curSkinned) {
+                    if (this.sUseSkinning !== null) gl.uniform1i(this.sUseSkinning, 0);
+                    if (this.sPos1 >= 0) gl.disableVertexAttribArray(this.sPos1);
+                    if (this.sBoneData >= 0) gl.disableVertexAttribArray(this.sBoneData);
+                    curSkinned = false;
+                }
+                gl.vertexAttribPointer(this.sVertexPosition, 3, gl.FLOAT, false, c.stride || 24, 0);
+            }
+
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, c.iBuf);
-            gl.drawElements(gl.TRIANGLES, c.iCount, gl.UNSIGNED_INT, 0);
+            gl.drawElements(gl.TRIANGLES, c.iCount, c.indexType || gl.UNSIGNED_INT, 0);
         }
 
+        if (curSkinned) {
+            if (this.sUseSkinning !== null) gl.uniform1i(this.sUseSkinning, 0);
+            if (this.sPos1 >= 0) gl.disableVertexAttribArray(this.sPos1);
+            if (this.sBoneData >= 0) gl.disableVertexAttribArray(this.sBoneData);
+        }
         gl.disableVertexAttribArray(this.sVertexPosition);
+        gl.activeTexture(gl.TEXTURE0);
+    }
+
+    // =========================================================================
+    // PR Vehicle Wrecks (geom2 compact binary loader & renderer)
+    // =========================================================================
+    _requestWreckTexture(texKey) {
+        if (!texKey) return null;
+        if (this.wreckTexCache[texKey] !== undefined) return this.wreckTexCache[texKey];
+        if (this.pendingWreckTex.has(texKey)) return null;
+        this.pendingWreckTex.add(texKey);
+
+        const img = new Image();
+        img.onload = () => {
+            this.pendingWreckTex.delete(texKey);
+            const gl = renderer3d.gl;
+            if (!gl) return;
+            const tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+            gl.generateMipmap(gl.TEXTURE_2D);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            const anisoExt = gl.getExtension("EXT_texture_filter_anisotropic")
+                || gl.getExtension("MOZ_EXT_texture_filter_anisotropic")
+                || gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
+            if (anisoExt) {
+                const maxAniso = gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1;
+                gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(16, maxAniso));
+            }
+            gl.bindTexture(gl.TEXTURE_2D, null);
+            this.wreckTexCache[texKey] = tex;
+            if (typeof requestUpdate === "function") requestUpdate();
+        };
+        img.onerror = () => {
+            this.pendingWreckTex.delete(texKey);
+            this.wreckTexCache[texKey] = null;
+        };
+        img.src = `Textures/wrecks/${texKey}.webp`;
+        return null;
+    }
+
+    fetchWreckModelAsync(vehKey) {
+        if (!vehKey || this.wreckMeshCache[vehKey] || this.pendingWreckFetches.has(vehKey) || this.failedWreckModels.has(vehKey)) return;
+        this.pendingWreckFetches.add(vehKey);
+
+        fetch(`models_3d_wrecks/${vehKey}.bin`)
+            .then((r) => (r.ok ? r.arrayBuffer() : null))
+            .then((buf) => {
+                this.pendingWreckFetches.delete(vehKey);
+                const gl = renderer3d.gl;
+                if (!gl || !buf || buf.byteLength < 28) {
+                    this.failedWreckModels.add(vehKey);
+                    return;
+                }
+                const dv = new DataView(buf);
+                const vcount = dv.getUint32(0, true);
+                const icount = dv.getUint32(4, true);
+                const groundOffset = dv.getFloat32(8, true);
+                const radius = dv.getFloat32(12, true);
+                const vertEnd = 24 + vcount * 20;
+                if (vcount === 0 || icount < 3 || vertEnd + icount * 2 > buf.byteLength) {
+                    this.failedWreckModels.add(vehKey);
+                    return;
+                }
+
+                const verts = new Float32Array(vcount * 8);
+                for (let i = 0; i < vcount; i++) {
+                    const src = 24 + i * 20;
+                    const dst = i * 8;
+                    verts[dst + 0] = dv.getFloat32(src + 0, true);
+                    verts[dst + 1] = dv.getFloat32(src + 4, true);
+                    verts[dst + 2] = dv.getFloat32(src + 8, true);
+                    verts[dst + 3] = dv.getInt8(src + 12) / 127.0;
+                    verts[dst + 4] = dv.getInt8(src + 13) / 127.0;
+                    verts[dst + 5] = dv.getInt8(src + 14) / 127.0;
+                    verts[dst + 6] = dv.getInt16(src + 16, true) / 4096.0;
+                    verts[dst + 7] = dv.getInt16(src + 18, true) / 4096.0;
+                }
+                const indices = new Uint16Array(buf, vertEnd, icount);
+
+                const vbo = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+                gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+
+                const ibo = gl.createBuffer();
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+                gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+
+                gl.bindBuffer(gl.ARRAY_BUFFER, null);
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+
+                this.wreckMeshCache[vehKey] = {
+                    vertexBuffer: vbo,
+                    indexBuffer: ibo,
+                    indexCount: icount,
+                    indexType: gl.UNSIGNED_SHORT,
+                    groundOffset: groundOffset,
+                    radius: radius
+                };
+                if (typeof requestUpdate === "function") requestUpdate();
+            })
+            .catch(() => {
+                this.pendingWreckFetches.delete(vehKey);
+                this.failedWreckModels.add(vehKey);
+            });
+    }
+
+    drawVehicleWrecks(viewMatrix, projectionMatrix) {
+        if (typeof window.getActiveVehicleWrecks !== "function") return;
+        const curTimeSec = this._getContinuousPlaybackTimeSec();
+        const wrecks = window.getActiveVehicleWrecks(curTimeSec, false);
+        if (!wrecks || wrecks.length === 0) return;
+
+        const gl = renderer3d.gl;
+        if (!gl || !this.program) return;
+        const hasHm = (typeof heightmap !== "undefined" && heightmap && heightmap.initialized);
+        const charredColor = [0.16, 0.15, 0.14];
+
+        gl.useProgram(this.program);
+        gl.uniformMatrix4fv(this.uViewMatrix, false, viewMatrix);
+        gl.uniformMatrix4fv(this.uProjectionMatrix, false, projectionMatrix);
+        if (this.uUvScroll !== null) gl.uniform4f(this.uUvScroll, 0.0, 0.0, 1.0, 0.0);
+        if (this.uCharredMix !== null) gl.uniform1f(this.uCharredMix, 1.0);
+        const sootTex = this._requestWreckTexture("prwreck_1024x1024_w");
+        if (sootTex && this.uWreckTex !== null) {
+            gl.activeTexture(gl.TEXTURE2);
+            gl.bindTexture(gl.TEXTURE_2D, sootTex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+            gl.uniform1i(this.uWreckTex, 2);
+            if (this.uHasWreckTex !== null) gl.uniform1i(this.uHasWreckTex, 1);
+        } else if (this.uHasWreckTex !== null) {
+            gl.uniform1i(this.uHasWreckTex, 0);
+        }
+
+        for (let i = 0; i < wrecks.length; i++) {
+            const w = wrecks[i];
+            if (w.destroyed) continue;
+
+            let wMesh = null;
+            if (w.hasBin && !this.failedWreckModels.has(w.vehKey)) {
+                wMesh = this.wreckMeshCache[w.vehKey];
+                if (!wMesh) {
+                    this.fetchWreckModelAsync(w.vehKey);
+                }
+            }
+
+            let slopePitch = 0.0, slopeRoll = 0.0;
+            if (!w.inAir && hasHm) {
+                const hL = heightmap.getHeightFromCoords(w.x - 1.5, w.z);
+                const hR = heightmap.getHeightFromCoords(w.x + 1.5, w.z);
+                const hB = heightmap.getHeightFromCoords(w.x, w.z - 1.5);
+                const hF = heightmap.getHeightFromCoords(w.x, w.z + 1.5);
+                if (Number.isFinite(hL) && Number.isFinite(hR) && Number.isFinite(hB) && Number.isFinite(hF)) {
+                    slopePitch = Math.atan2(hF - hB, 3.0) * 0.85;
+                    slopeRoll = Math.atan2(hL - hR, 3.0) * 0.85;
+                }
+            }
+
+            const gOff = wMesh ? (wMesh.groundOffset || 0.0) : 0.0;
+            const modelMat = mat4.create();
+            mat4.translate(modelMat, modelMat, [w.x, w.y + gOff, -w.z]);
+            if (Math.abs(slopePitch) > 0.005) mat4.rotateX(modelMat, modelMat, slopePitch);
+            if (Math.abs(slopeRoll) > 0.005) mat4.rotateZ(modelMat, modelMat, slopeRoll);
+            mat4.rotateY(modelMat, modelMat, -(w.rotDeg * Math.PI / 180.0));
+            if (Math.abs(w.pitchRad) > 0.005) mat4.rotateX(modelMat, modelMat, w.pitchRad);
+            if (Math.abs(w.rollRad) > 0.005) mat4.rotateZ(modelMat, modelMat, w.rollRad);
+
+            if (wMesh) {
+                const wTex = this._requestWreckTexture(w.tex);
+                gl.uniformMatrix4fv(this.uModelMatrix, false, modelMat);
+                gl.uniform3f(this.uTeamColor, charredColor[0], charredColor[1], charredColor[2]);
+                gl.uniform1f(this.uIsSelected, 0.0);
+                if (wTex) {
+                    gl.activeTexture(gl.TEXTURE0);
+                    gl.bindTexture(gl.TEXTURE_2D, wTex);
+                    gl.uniform1i(this.uEntityTex, 0);
+                    gl.uniform1i(this.uUseTexture, 1);
+                } else {
+                    gl.uniform1i(this.uUseTexture, 0);
+                }
+
+                gl.bindBuffer(gl.ARRAY_BUFFER, wMesh.vertexBuffer);
+                gl.enableVertexAttribArray(this.aVertexPosition);
+                gl.vertexAttribPointer(this.aVertexPosition, 3, gl.FLOAT, false, 32, 0);
+                if (this.aVertexNormal >= 0) {
+                    gl.enableVertexAttribArray(this.aVertexNormal);
+                    gl.vertexAttribPointer(this.aVertexNormal, 3, gl.FLOAT, false, 32, 12);
+                }
+                if (this.aVertexUV >= 0) {
+                    gl.enableVertexAttribArray(this.aVertexUV);
+                    gl.vertexAttribPointer(this.aVertexUV, 2, gl.FLOAT, false, 32, 24);
+                }
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wMesh.indexBuffer);
+                gl.drawElements(gl.TRIANGLES, wMesh.indexCount, wMesh.indexType, 0);
+
+                if (this._shadowCasters && this._shadowCasters.length < 256) {
+                    this._shadowCasters.push({
+                        vBuf: wMesh.vertexBuffer,
+                        iBuf: wMesh.indexBuffer,
+                        iCount: wMesh.indexCount,
+                        indexType: wMesh.indexType,
+                        stride: 32,
+                        modelMatrix: modelMat
+                    });
+                }
+            } else {
+                const intactKey = "vehicle_" + w.vehKey;
+                const fallbackMesh = this.gpuMeshCache[intactKey];
+                if (fallbackMesh && !fallbackMesh.isNullMesh) {
+                    this.renderSingleMesh(fallbackMesh, modelMat, viewMatrix, projectionMatrix, charredColor, false, 0.0, false, true, false);
+                }
+            }
+        }
+        gl.useProgram(this.program);
+        if (this.uCharredMix !== null) gl.uniform1f(this.uCharredMix, 0.0);
+        if (this.uHasWreckTex !== null) gl.uniform1i(this.uHasWreckTex, 0);
     }
 }
 

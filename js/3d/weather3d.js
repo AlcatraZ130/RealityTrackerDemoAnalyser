@@ -248,7 +248,10 @@ class Weather3dRenderer extends Initializable {
         const cam = renderer3d.cameraPos;
         const camRight = [viewMat[0], viewMat[4], viewMat[8]];
         const camUp = [viewMat[1], viewMat[5], viewMat[9]];
-        const t = (performance.now() * 0.001) % 10000.0;
+        const demoSec = (typeof entities3dRenderer !== "undefined" && entities3dRenderer && typeof entities3dRenderer._getContinuousPlaybackTimeSec === "function" && typeof Tick_Current !== "undefined" && Tick_Current > 0)
+            ? entities3dRenderer._getContinuousPlaybackTimeSec()
+            : (performance.now() * 0.001);
+        const t = demoSec % 10000.0;
 
         gl.useProgram(this.program);
         gl.uniformMatrix4fv(this.uViewMatrix, false, viewMat);

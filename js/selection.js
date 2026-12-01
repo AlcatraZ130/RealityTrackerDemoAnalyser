@@ -29,30 +29,54 @@ const SELECTED_NOTHING = -99999
 // Currently selected player, to draw as white. takes priority over squad.
 var SelectedPlayer = SELECTED_NOTHING
 var SelectedVehicle = SELECTED_NOTHING
+var SelectedFob = SELECTED_NOTHING
 // Currently selected squad, to draw as green 
 var SelectedSquadTeam = SELECTED_NOTHING
 var SelectedSquadNumber = SELECTED_NOTHING
+
+function selection_SelectFob(fobId) {
+	if (fobId == SelectedFob) fobId = SELECTED_NOTHING;
+	if (SelectedPlayer != SELECTED_NOTHING) selection_SelectPlayer(SELECTED_NOTHING);
+	if (SelectedVehicle != SELECTED_NOTHING) selection_SelectVehicle(SELECTED_NOTHING);
+	if (typeof buildingHeightmap !== "undefined") buildingHeightmap.setSelectedObb(null);
+	SelectedFob = (fobId != SELECTED_NOTHING && typeof AllFobs !== "undefined" && fobId in AllFobs) ? fobId : SELECTED_NOTHING;
+	selection_UpdateInformationBox();
+	if (SelectedFob != SELECTED_NOTHING) {
+		$("#selection").dialog("open");
+	} else {
+		$("#selection").dialog("close");
+	}
+	requestUpdate();
+}
 
 function selection_SelectObject(obj) {
 	if (obj && obj._isHudAction) return;
 	if (obj == null) {
 		if (typeof buildingHeightmap !== "undefined") buildingHeightmap.setSelectedObb(null);
+		SelectedFob = SELECTED_NOTHING;
 		selection_SelectPlayer(SELECTED_NOTHING);
 		selection_SelectVehicle(SELECTED_NOTHING);
 	}
 	else if (obj instanceof PlayerObject) {
 		if (typeof buildingHeightmap !== "undefined") buildingHeightmap.setSelectedObb(null);
+		SelectedFob = SELECTED_NOTHING;
 		selection_SelectPlayer(obj.id);
 	}
 	else if (obj instanceof VehicleObject) {
 		if (typeof buildingHeightmap !== "undefined") buildingHeightmap.setSelectedObb(null);
+		SelectedFob = SELECTED_NOTHING;
 		selection_SelectVehicle(obj.id);
+	}
+	else if (obj && obj.id != null && typeof AllFobs !== "undefined" && AllFobs[obj.id] === obj) {
+		selection_SelectFob(obj.id);
 	}
 	else if (obj instanceof ProjObject && obj.player != null) {
 		if (typeof buildingHeightmap !== "undefined") buildingHeightmap.setSelectedObb(null);
+		SelectedFob = SELECTED_NOTHING;
 		selection_SelectPlayer(obj.player.id, true);
 	}
 	else if (obj && obj._isBuildingObb) {
+		SelectedFob = SELECTED_NOTHING;
 		selection_SelectPlayer(SELECTED_NOTHING);
 		selection_SelectVehicle(SELECTED_NOTHING);
 		if (typeof buildingHeightmap !== "undefined") {
@@ -535,6 +559,58 @@ function selection_UpdateInformationBox()
 			div.classList.add("color_Team1")
 		else	
 			div.classList.add("color_Team2")
+	}
+	// FOB / Hideout is selected
+	else if (typeof SelectedFob !== "undefined" && SelectedFob != SELECTED_NOTHING && typeof AllFobs !== "undefined" && AllFobs[SelectedFob])
+	{
+		const fob = AllFobs[SelectedFob];
+		const curT = (typeof CurrentTime !== "undefined" && typeof DemoStartTime !== "undefined")
+			? Math.max(0.0, (CurrentTime - DemoStartTime) / 1000.0) : 0.0;
+		const teamFac = (fob.team === 1)
+			? (typeof OpForTeam !== "undefined" && OpForTeam ? OpForTeam.toUpperCase() : "OPFOR")
+			: (typeof BluForTeam !== "undefined" && BluForTeam ? BluForTeam.toUpperCase() : "BLUFOR");
+		// Count BOTH real supply crates in AllVehicles AND predicted supply crates within 50m of this FOB!
+		let crateCount = 0;
+		let crateUnits = 0;
+		if (typeof AllVehicles !== "undefined") {
+			for (const vid in AllVehicles) {
+				const v = AllVehicles[vid];
+				if (!v || !v.name) continue;
+				const vn = v.name.toLowerCase();
+				if (!vn.includes("supply_crate") && !vn.includes("supplycrate")) continue;
+				const vx = (typeof v.getX === "function") ? v.getX() : v.X;
+				const vz = (typeof v.getZ === "function") ? v.getZ() : v.Z;
+				if (vx != null && vz != null && Math.hypot(vx - fob.X, vz - fob.Z) <= 50.0) {
+					crateCount++;
+					crateUnits += vn.includes("light_supply") ? 1 : 2;
+				}
+			}
+		}
+		if (typeof window.getActivePredictedCrates === "function") {
+			const pCrates = window.getActivePredictedCrates(curT);
+			for (let ci = 0; ci < pCrates.length; ci++) {
+				const c = pCrates[ci];
+				if (c.fobId === fob.id || Math.hypot(c.x - fob.X, c.z - fob.Z) <= 50.0) {
+					crateCount++;
+					crateUnits += (c.units || 2);
+				}
+			}
+		}
+		div.innerHTML = `
+			<div style="font-size: 11px; line-height: 1.45; color: #fff; padding: 2px 0;">
+				<div style="font-weight: bold; font-size: 12px; margin-bottom: 4px;">
+					FOB / Firebase #${fob.id} (${escapeHtml(teamFac)})
+				</div>
+				<div style="display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px; font-size: 10.5px; background: rgba(255,255,255,0.06); padding: 5px 6px; border-radius: 3px;">
+					<div><b>Supplies:</b> ${crateCount} crate${crateCount === 1 ? "" : "s"} (${crateUnits}u)</div>
+					<div><b>Pos Y:</b> ${(fob.Y || 0).toFixed(1)}</div>
+					<div><b>Pos X:</b> ${(fob.X || 0).toFixed(1)}</div>
+					<div><b>Pos Z:</b> ${(fob.Z || 0).toFixed(1)}</div>
+				</div>
+			</div>
+		`;
+		if (fob.team == 1) div.classList.add("color_Team1");
+		else div.classList.add("color_Team2");
 	}
 	// Building Footprint is selected
 	else if (typeof buildingHeightmap !== "undefined" && buildingHeightmap.selectedObb)

@@ -43,6 +43,7 @@ class Renderer3d extends Initializable {
         this.dataReady = true;
         this.fpvYawOffset = 0;
         this.fpvPitch = 0;
+        this._fpvAimPitchDeg = 0;
         this._fpvInitialized = false;
         this._fpvSmoothPos = vec3.create();
         this._fpvSmoothYaw = 0;
@@ -241,6 +242,28 @@ class Renderer3d extends Initializable {
                 if (perpDist <= vehRadius) {
                     bestRayDist = t;
                     bestEntity = v;
+                }
+            }
+        }
+
+        // 3. Raycast FOBs / Hideouts (so clicking directly on the 3D FOB model selects it!)
+        if (typeof AllFobs !== "undefined") {
+            for (const fobId in AllFobs) {
+                const fob = AllFobs[fobId];
+                if (!fob || fob.X == null || isNaN(fob.X)) continue;
+                const groundY = (typeof heightmap !== "undefined" && heightmap.initialized)
+                    ? heightmap.getHeightFromCoords(fob.X, fob.Z) : 0;
+                const objY = (typeof fob.Y === "number") ? fob.Y : parseFloat(fob.Y);
+                const baseElevY = (Number.isFinite(objY) && objY > groundY + 0.25) ? objY : groundY;
+                const targetCenter = vec3.set(vec3.create(), fob.X, baseElevY + 1.4, -fob.Z);
+                const toTarget = vec3.sub(vec3.create(), targetCenter, camPos);
+                const t = vec3.dot(toTarget, rayDir);
+                if (t < 0.5 || t > bestRayDist) continue;
+                const projPoint = vec3.scaleAndAdd(vec3.create(), camPos, rayDir, t);
+                const perpDist = vec3.dist(targetCenter, projPoint);
+                if (perpDist <= 3.8) {
+                    bestRayDist = t;
+                    bestEntity = fob;
                 }
             }
         }
@@ -506,6 +529,10 @@ class Renderer3d extends Initializable {
                 ? entities3dRenderer.resolveVehicleSeat(v, p, new Set())
                 : { visible3p: false, cam: [0, 1.8, 0], yaw: 0, onTurret: false, enclosed1pv: false };
 
+            const vLow = String(v.name || v.templateName || "").toLowerCase();
+            const isArmoredVeh = /_(tnk|ifv|apc|aav|atm|acv|aa|spg)_|tank|abrams|t72|t90|t62|t55|challenger|leopard|merkava|leclerc|type98|bmp|bradley|warrior|cv90|marder|stryker|btr|lav|shilka|tunguska|gepard|m113|mtlb|aavp|fv432|zbd|bmd|btrd|brdm|fuchs|boxer|fennek|tpz|stormer|scimitar/.test(vLow);
+            const isEnclosedArmoredSeat = !!(seat && (seat.enclosed1pv || (isArmoredVeh && !seat.visible3p)));
+
             const state = {
                 active: true,
                 mode: "vehicle",
@@ -514,7 +541,7 @@ class Renderer3d extends Initializable {
                 fpvPlayerId: p ? p.id : null,
                 fpvVehicleId: v.id,
                 seat: seat,
-                fpvEnclosed: !!(seat && seat.enclosed1pv),
+                fpvEnclosed: isEnclosedArmoredSeat,
                 fpvHidePlayer: true,
                 fpvHideVehicle: false,
                 crewIds: crewIds,
@@ -618,9 +645,32 @@ class Renderer3d extends Initializable {
             const eyeHeight = (!p.isAlive) ? 0.30 : (stance === "prone" ? 0.37 : (stance === "crouch" ? 0.95 : 1.47));
             const floorY = Math.max(supportY, py - pelvisOffset);
             const rad = (rotDeg * Math.PI) / 180.0;
-            const targetX = px + Math.sin(rad) * 0.08;
-            const targetY = floorY + eyeHeight;
-            const targetZ = -(pz + Math.cos(rad) * 0.08);
+            let targetX = px + Math.sin(rad) * 0.08;
+            let targetY = floorY + eyeHeight;
+            let targetZ = -(pz + Math.cos(rad) * 0.08);
+            // Place Infantry 1PV camera right at the soldier's live head bone (with head/helmet hidden & body+weapon visible!)
+            if (p.isAlive && Array.isArray(p._fpvHeadWorld) && Math.abs((this._renderFrameStamp || 0) - (p._fpvHeadStamp || -999)) <= 3) {
+                const fwdOff = (stance === "prone") ? 0.14 : 0.09;
+                targetX = p._fpvHeadWorld[0] + Math.sin(rad) * fwdOff;
+                targetY = p._fpvHeadWorld[1] + 0.02;
+                targetZ = p._fpvHeadWorld[2] - Math.cos(rad) * fwdOff;
+            }
+
+            // Smooth predictive aiming yaw & pitch + firing recoil in Infantry 1PV (zero snapping!)
+            let aimTargetPitchDeg = 0.0;
+            let aimRecoilDeg = 0.0;
+            let targetYawDeg1pv = rotDeg;
+            if (typeof window.getPlayerAimState === "function" && typeof entities3dRenderer !== "undefined" && entities3dRenderer && typeof entities3dRenderer._getContinuousPlaybackTimeSec === "function") {
+                const aim = window.getPlayerAimState(p.id, entities3dRenderer._getContinuousPlaybackTimeSec(), px, targetY, pz);
+                if (aim) {
+                    aimTargetPitchDeg = aim.pitchDeg;
+                    aimRecoilDeg = aim.recoilDeg || 0.0;
+                    if (aim.targetYawDeg != null && aim.weight > 0.001) {
+                        const dY = ((aim.targetYawDeg - rotDeg + 540) % 360) - 180;
+                        targetYawDeg1pv = ((rotDeg + dY * aim.weight) % 360 + 360) % 360;
+                    }
+                }
+            }
 
             const dx = targetX - this._fpvSmoothPos[0];
             const dy = targetY - this._fpvSmoothPos[1];
@@ -629,22 +679,30 @@ class Renderer3d extends Initializable {
 
             if (isNewTarget || fastFwd || distSq > 100.0) {
                 vec3.set(this._fpvSmoothPos, targetX, targetY, targetZ);
-                this._fpvSmoothYaw = ((rotDeg % 360) + 360) % 360;
+                this._fpvSmoothYaw = ((targetYawDeg1pv % 360) + 360) % 360;
+                this._fpvAimPitchDeg = aimTargetPitchDeg;
             } else {
                 const alphaXZ = 1.0 - Math.exp(-15.0 * safeDt);
                 const alphaY = 1.0 - Math.exp(-8.0 * safeDt);
-                const alphaYaw = 1.0 - Math.exp(-18.0 * safeDt);
+                const alphaYaw = 1.0 - Math.exp(-5.5 * safeDt);
                 this._fpvSmoothPos[0] += dx * alphaXZ;
                 this._fpvSmoothPos[1] += dy * alphaY;
                 this._fpvSmoothPos[2] += dz * alphaXZ;
-                const yawDiff = ((rotDeg - this._fpvSmoothYaw + 540) % 360) - 180;
-                this._fpvSmoothYaw = ((this._fpvSmoothYaw + yawDiff * alphaYaw) % 360 + 360) % 360;
-                if (distSq > 0.0001 || Math.abs(yawDiff) > 0.05) settled = false;
+                const yawDiff = ((targetYawDeg1pv - this._fpvSmoothYaw + 540) % 360) - 180;
+                const maxYawStep = 36.0 * safeDt; // Deliberate PR infantry aiming pace -> never snaps!
+                const yawStep = Math.max(-maxYawStep, Math.min(maxYawStep, yawDiff * alphaYaw));
+                this._fpvSmoothYaw = ((this._fpvSmoothYaw + yawStep) % 360 + 360) % 360;
+
+                const maxStep = 22.0 * safeDt;
+                const diffP = aimTargetPitchDeg - this._fpvAimPitchDeg;
+                const smoothStep = diffP * (1.0 - Math.exp(-5.5 * safeDt));
+                this._fpvAimPitchDeg += Math.max(-maxStep, Math.min(maxStep, smoothStep));
+                if (distSq > 0.0001 || Math.abs(yawDiff) > 0.05 || Math.abs(diffP) > 0.05) settled = false;
             }
 
             vec4.set(this.cameraPos, this._fpvSmoothPos[0], this._fpvSmoothPos[1], this._fpvSmoothPos[2], 1.0);
             this.cameraYaw = ((-this._fpvSmoothYaw - this.fpvYawOffset) % 360 + 360) % 360;
-            this.cameraPitch = clamp(-85, this.fpvPitch, 85);
+            this.cameraPitch = clamp(-85, this.fpvPitch + this._fpvAimPitchDeg + aimRecoilDeg, 85);
             this._fpvViewQuat = null;
             this._fpvLastTargetKey = targetKey;
             this._fpvInitialized = true;
@@ -703,22 +761,43 @@ class Renderer3d extends Initializable {
         let activeMatrix = modelMatrix;
         let useTurretYaw = false;
         let turretRelYawRad = 0.0;
+        let turretPitchRad = 0.0;
         if (seat.onTurret && typeof entities3dRenderer !== "undefined" && entities3dRenderer && gpuMesh && gpuMesh.isMultiPart && gpuMesh.turret) {
             turretRelYawRad = (typeof entities3dRenderer.getVehicleTurretRelYawRad === "function")
                 ? entities3dRenderer.getVehicleTurretRelYawRad(v, vRotDeg)
                 : ((typeof v._turretRelYawRad === "number" && Number.isFinite(v._turretRelYawRad)) ? v._turretRelYawRad : 0.0);
+            turretPitchRad = (typeof entities3dRenderer.getVehicleTurretPitchRad === "function")
+                ? entities3dRenderer.getVehicleTurretPitchRad(v, vx, vy + 2.0, vz)
+                : 0.0;
             useTurretYaw = true;
-            if (Math.abs(turretRelYawRad) > 0.0005) {
+            if (Math.abs(turretRelYawRad) > 0.0005 || Math.abs(turretPitchRad) > 0.0005) {
                 const piv = gpuMesh.turret.pivot || [0.0, 1.5, 0.0];
                 const turretMatrix = mat4.clone(modelMatrix);
                 mat4.translate(turretMatrix, turretMatrix, piv);
-                mat4.rotateY(turretMatrix, turretMatrix, turretRelYawRad);
+                if (Math.abs(turretRelYawRad) > 0.0005) {
+                    mat4.rotateY(turretMatrix, turretMatrix, turretRelYawRad);
+                }
+                if (Math.abs(turretPitchRad) > 0.0005) {
+                    // Camera rides rigidly WITH the pitching turret/cannon so the turret NEVER clips the optics!
+                    mat4.rotateX(turretMatrix, turretMatrix, turretPitchRad);
+                }
                 mat4.translate(turretMatrix, turretMatrix, [-piv[0], -piv[1], -piv[2]]);
                 activeMatrix = turretMatrix;
             }
         }
 
-        const camLocal = (Array.isArray(seat.cam) && seat.cam.length >= 3) ? seat.cam : [0, 1.8, 0];
+        let camLocal = (Array.isArray(seat.cam) && seat.cam.length >= 3) ? [seat.cam[0], seat.cam[1], seat.cam[2]] : [0, 1.8, 0];
+        // Open-top standing turret gunners (HMMWV, uparmored HMMWV, MRAP, etc.): place 1PV camera at the gunner's head
+        // height (`seat.pos[1] + 0.48`) instead of low inside the roof turret ring / behind the gun shield!
+        if (!st.fpvEnclosed && seat.visible3p && seat.pose === "stand" && seat.onTurret && Array.isArray(seat.pos) && seat.pos.length >= 3) {
+            const vNameLow = String(v.name || v.templateName || "").toLowerCase();
+            const headEyeY = seat.pos[1] + 0.48;
+            if (camLocal[1] < headEyeY && (vNameLow.includes("hmmwv") || camLocal[1] < 2.10)) {
+                camLocal[0] = seat.pos[0];
+                camLocal[1] = headEyeY;
+                camLocal[2] = Math.max(camLocal[2], seat.pos[2] - 0.14);
+            }
+        }
         const worldEye = vec3.transformMat4(vec3.create(), camLocal, activeMatrix);
         // Lock camera directly to the vehicle's interpolated world seat position (zero trailing lag at high speed)
         vec3.copy(this._fpvSmoothPos, worldEye);
@@ -745,7 +824,29 @@ class Renderer3d extends Initializable {
             quat.rotateY(qView, qView, -(localLookYawDeg * Math.PI / 180.0));
         }
 
-        const localPitchDeg = clamp(-85, this.fpvPitch, 85);
+        // Smooth predictive turret/cannon pitch & recoil in Vehicle Gunner 1PV!
+        // When `useTurretYaw`, camera is locked to the exact `turretPitchRad` of the 3D turret so cannon & camera pitch together!
+        let vAimTargetPitchDeg = useTurretYaw ? (turretPitchRad * 180.0 / Math.PI) : 0.0;
+        let vAimRecoilDeg = 0.0;
+        const isGunner1pv = useTurretYaw || (p && (p.vehicleSlot !== 0 || v.ns_isStationaryWeapon));
+        if (isGunner1pv && typeof window.getVehicleAimState === "function" && typeof entities3dRenderer !== "undefined" && entities3dRenderer && typeof entities3dRenderer._getContinuousPlaybackTimeSec === "function") {
+            const vAim = window.getVehicleAimState(v.id, entities3dRenderer._getContinuousPlaybackTimeSec(), vx, vy + 2.0, vz);
+            if (vAim) {
+                if (!useTurretYaw) vAimTargetPitchDeg = vAim.pitchDeg;
+                vAimRecoilDeg = vAim.recoilDeg || 0.0;
+            }
+        }
+        if (useTurretYaw || isNewTarget || fastFwd) {
+            this._fpvAimPitchDeg = vAimTargetPitchDeg;
+        } else {
+            const maxStep = 28.0 * safeDt;
+            const diffP = vAimTargetPitchDeg - this._fpvAimPitchDeg;
+            const smoothStep = diffP * (1.0 - Math.exp(-7.5 * safeDt));
+            this._fpvAimPitchDeg += Math.max(-maxStep, Math.min(maxStep, smoothStep));
+            if (Math.abs(diffP) > 0.05) settled = false;
+        }
+
+        const localPitchDeg = clamp(-85, this.fpvPitch + this._fpvAimPitchDeg + vAimRecoilDeg, 85);
         quat.rotateX(qView, qView, localPitchDeg * Math.PI / 180.0);
         quat.normalize(qView, qView);
         this._fpvViewQuat = qView;

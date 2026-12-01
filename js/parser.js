@@ -481,6 +481,8 @@ function PlayerUpdate(FullMessage)
 			Player.health = val;
 			if (InitialParse && val > prevHealth) {
 				_predOnPlayerHealthGain(Player, prevHealth, val, _timeCounter);
+			} else if (InitialParse && val < prevHealth && val > 0 && (prevHealth - val) >= 10) {
+				_predRecordPlayerDamage(id, prevHealth - val, Player.X, Player.Y || 0, Player.Z, _timeCounter);
 			}
 		}
 
@@ -524,7 +526,9 @@ function PlayerUpdate(FullMessage)
 					Player.awaitingSpawnSkin = true;
 					if (InitialParse) {
 						Player.ns_predAliveSince = _timeCounter;
+						Player._predJustSpawned = true;
 						_predRecordInterrupt(id, _timeCounter);
+						_ragdollRecordRevive(id, _timeCounter);
 					}
 				}
 			}
@@ -533,6 +537,7 @@ function PlayerUpdate(FullMessage)
 				Player.isAlive = false
 				if (wasAlive && InitialParse) {
 					_predRecordInterrupt(id, _timeCounter);
+					_ragdollRecordDeath(id, Player, _timeCounter);
 				}
 			}
 		}
@@ -549,6 +554,10 @@ function PlayerUpdate(FullMessage)
 			pos += 6
 			if (InitialParse) {
 				_predRecordPosition(id, Player.X, Player.Z, _timeCounter);
+				if (Player._predJustSpawned) {
+					Player._predJustSpawned = false;
+					_predCheckFobSpawnConfirm(Player, _timeCounter);
+				}
 			}
 		}
 		if (flags & PLAYERUPDATEFLAGS.ROTATION)
@@ -896,9 +905,21 @@ function VehicleUpdate(FullMessage)
 		}
 		if (flags & VEHICLEUPDATEFLAGS.POSITION)
 		{
-			CurrentVehicle.X = FullMessage.getInt16(pos, true)
-			CurrentVehicle.Y = FullMessage.getInt16(pos + 2, true)
-			CurrentVehicle.Z = FullMessage.getInt16(pos + 4, true)
+			const newX = FullMessage.getInt16(pos, true);
+			const newY = FullMessage.getInt16(pos + 2, true);
+			const newZ = FullMessage.getInt16(pos + 4, true);
+			if (InitialParse && CurrentVehicle._lastPosT != null && _timeCounter > CurrentVehicle._lastPosT) {
+				const dtPos = _timeCounter - CurrentVehicle._lastPosT;
+				if (dtPos <= 1.5) {
+					CurrentVehicle._vx = (newX - CurrentVehicle.X) / dtPos;
+					CurrentVehicle._vy = (newY - CurrentVehicle.Y) / dtPos;
+					CurrentVehicle._vz = (newZ - CurrentVehicle.Z) / dtPos;
+				}
+			}
+			CurrentVehicle.X = newX;
+			CurrentVehicle.Y = newY;
+			CurrentVehicle.Z = newZ;
+			if (InitialParse) CurrentVehicle._lastPosT = _timeCounter;
 			pos += 6
 		}
 		if (flags & VEHICLEUPDATEFLAGS.ROTATION)
@@ -909,6 +930,9 @@ function VehicleUpdate(FullMessage)
 
 		if (InitialParse && CurrentVehicle.trackMode && (flags & (VEHICLEUPDATEFLAGS.POSITION | VEHICLEUPDATEFLAGS.ROTATION))) {
 			_vehTrackRecordSample(id, CurrentVehicle.trackMode, CurrentVehicle.name, _timeCounter, CurrentVehicle.X, CurrentVehicle.Y, CurrentVehicle.Z, CurrentVehicle.rotation);
+		}
+		if (InitialParse && (flags & (VEHICLEUPDATEFLAGS.POSITION | VEHICLEUPDATEFLAGS.ROTATION))) {
+			_predRecordSupplyVehicleSample(CurrentVehicle, _timeCounter);
 		}
 
 		if (flags & VEHICLEUPDATEFLAGS.HEALTH)
@@ -921,6 +945,9 @@ function VehicleUpdate(FullMessage)
 			pos += 2
 			if (InitialParse && !CurrentVehicle.isNew && prevVehHealth != null && val !== prevVehHealth) {
 				_predOnVehicleHealthChange(CurrentVehicle, prevVehHealth, val, _timeCounter);
+				if (val < prevVehHealth && val > 0 && (prevVehHealth - val) >= 40) {
+					_predRecordVehicleDamage(id, prevVehHealth - val, CurrentVehicle.X, CurrentVehicle.Y || 0, CurrentVehicle.Z, _timeCounter);
+				}
 			}
 
 			onVehicleDataChange(id)
@@ -1286,6 +1313,13 @@ function ProjAdd(FullMessage)
 	if (InitialParse) {
 		_predOnProjAdd(parsed[1], parsed[2], parsed[3], _timeCounter);
 		_projTrackRecordSample(parsed[0], parsed[2], _timeCounter, parsed[5], parsed[6], parsed[7], parsed[4]);
+		_predRecordProjAim(parsed[0], parsed[1], parsed[2], parsed[3], parsed[4], parsed[5], parsed[6], parsed[7], _timeCounter);
+		_fxRecordLaunch(parsed[1], parsed[2], parsed[3], parsed[4], parsed[5], parsed[6], parsed[7], _timeCounter);
+	} else if (!isFastForwarding && typeof AllPlayers !== "undefined" && AllPlayers[parsed[1]]) {
+		const curSec = (typeof CurrentTime !== "undefined" && typeof DemoStartTime !== "undefined")
+			? Math.max(0.0, (CurrentTime - DemoStartTime) / 1000.0)
+			: _timeCounter;
+		AllPlayers[parsed[1]]._lastFireTimeSec = curSec;
 	}
 	
 }
@@ -1910,6 +1944,13 @@ function ProjAdd(FullMessage)
 	if (InitialParse) {
 		_predOnProjAdd(parsed[1], parsed[2], parsed[3], _timeCounter);
 		_projTrackRecordSample(parsed[0], parsed[2], _timeCounter, parsed[5], parsed[6], parsed[7], parsed[4]);
+		_predRecordProjAim(parsed[0], parsed[1], parsed[2], parsed[3], parsed[4], parsed[5], parsed[6], parsed[7], _timeCounter);
+		_fxRecordLaunch(parsed[1], parsed[2], parsed[3], parsed[4], parsed[5], parsed[6], parsed[7], _timeCounter);
+	} else if (!isFastForwarding && typeof AllPlayers !== "undefined" && AllPlayers[parsed[1]]) {
+		const curSec = (typeof CurrentTime !== "undefined" && typeof DemoStartTime !== "undefined")
+			? Math.max(0.0, (CurrentTime - DemoStartTime) / 1000.0)
+			: _timeCounter;
+		AllPlayers[parsed[1]]._lastFireTimeSec = curSec;
 	}
 
 	if (!isFastForwarding && typeof triggerShootingShockwave === 'function' && parsed && parsed[5] != null && parsed[7] != null) {
@@ -1958,6 +1999,10 @@ function ProjRemoved(FullMessage)
 		const proj = AllProj[index]
 		if (InitialParse) {
 			_projTrackClose(index);
+			if (proj) {
+				_wreckRecordDetonation(proj, _timeCounter);
+				_fxRecordExplosion(proj.X, proj.Y || 0, proj.Z, proj.type, proj.templateName, index, _timeCounter);
+			}
 		}
 		if (proj && typeof trigger3DExplosion === "function") {
 			let px = (typeof proj.getX === "function") ? proj.getX() : proj.X;
@@ -2041,6 +2086,20 @@ $(() =>
 
 			obj.Distance = Math.round(Math.sqrt(Math.pow(x2 - x1, 2) + Math.pow(y2 - y1, 2) + Math.pow(z2 - z1, 2)))
 			obj.isTeamkill = AttackerObj.team == VictimObj.team
+			if (InitialParse) {
+				const dx = x2 - x1;
+				const dz = y2 - y1;
+				const len = Math.hypot(dx, dz);
+				if (len > 0.1) {
+					VictimObj._lastKillDirX = dx / len;
+					VictimObj._lastKillDirZ = dz / len;
+					VictimObj._lastKillDirTick = _timeCounter;
+				}
+				const shotYaw = Math.atan2(dx, dz) * 180.0 / Math.PI;
+				_fxRecordKillEffects(AttackerObj, VictimObj, Weapon, shotYaw, _timeCounter);
+				_predOnKill(AttackerObj, Weapon, _timeCounter);
+				_predRecordKillAim(AttackerObj, VictimObj, Weapon, _timeCounter);
+			}
 		}
 			
 		return obj
@@ -2143,14 +2202,20 @@ $(() =>
 	{
 		const vehicleID = FullMessage.getInt16(1, true)
 		const vehicle = AllVehicles[vehicleID]
-		if (InitialParse && vehicle && vehicle.trackMode) {
-			_vehTrackBreakSegment(vehicleID);
+		if (InitialParse && vehicle) {
+			if (vehicle.trackMode) _vehTrackBreakSegment(vehicleID);
+			_wreckRecordVehicleDestroyed(vehicle, _timeCounter);
 		}
 		delete AllVehicles[vehicleID]
 		
 		const playerKnown = (FullMessage.getUint8(3) != 0)
 		const playerID = FullMessage.getUint8(4)
 		const player = playerKnown ? AllPlayers[playerID] : null
+		if (InitialParse && vehicle) {
+			if (!_predVehDestroyTimes[vehicleID]) _predVehDestroyTimes[vehicleID] = [];
+			_predVehDestroyTimes[vehicleID].push(_timeCounter);
+			if (player) _predRecordVehicleDestroyAim(player, vehicle, _timeCounter);
+		}
 		
 		var obj = {
 			vehicleID: vehicleID,
@@ -2489,18 +2554,48 @@ function shallowCopy(Source, Target)
 // Phase 4: Predictive Equipment Timeline (Lookahead Pre-Analysis Engine)
 // =========================================================================
 window.PlayerActionTimeline = {};
+window.FobStateTimeline = {};
+window.PredictedSupplyCrates = [];
+window.PlayerAimTimeline = {};
+window.VehicleAimTimeline = {};
 var _predRawEvents = {};
 var _predInterrupts = {};
 var _predPosHist = {};
 var _predActiveFobs = {};
+var _predFobRecords = {};
+var _predSupplyVehTracks = {};
+var _predHeavyEmplacements = [];
+var _predRawPlayerAims = {};
+var _predRawVehicleAims = {};
+var _predPendingProjAims = [];
+var _predPlayerDamageHist = {};
+var _predVehicleDamageHist = {};
+var _predVehDestroyTimes = {};
+var _predRawAAMissiles = [];
 var _predLastFobScanT = -10;
 
 function resetPredictiveTimelineCollector() {
 	window.PlayerActionTimeline = {};
+	window.FobStateTimeline = {};
+	window.PredictedSupplyCrates = [];
+	window.PlayerAimTimeline = {};
+	window.VehicleAimTimeline = {};
+	window.PredictedFlareBursts = [];
+	window.PredictedFlares = [];
 	_predRawEvents = {};
 	_predInterrupts = {};
 	_predPosHist = {};
 	_predActiveFobs = {};
+	_predFobRecords = {};
+	_predSupplyVehTracks = {};
+	_predHeavyEmplacements = [];
+	_predRawPlayerAims = {};
+	_predRawVehicleAims = {};
+	_predPendingProjAims = [];
+	_predPlayerDamageHist = {};
+	_predVehicleDamageHist = {};
+	_predVehDestroyTimes = {};
+	_predRawAAMissiles = [];
 	_predLastFobScanT = -10;
 }
 
@@ -2591,7 +2686,7 @@ function _predOnProjAdd(shooterId, projType, templateName, tSec) {
 	const tLow = (templateName || "").toLowerCase();
 	if (projType === 35) {
 		// AA launcher (Stinger, Igla, Starstreak): ~4s aim/lock + release
-		_predAddRawEvent(shooterId, tSec, 4.0, 1.5, "launcher", "launcher", 95, tLow);
+		_predAddRawEvent(shooterId, tSec, 4.0, 1.5, "launcher", "aa", 95, tLow);
 	} else if (projType === 33 || projType === 34) {
 		// HAT / Guided infantry AT (SRAW, Eryx, RPG-29, Milan, etc.)
 		_predAddRawEvent(shooterId, tSec, 3.5, 1.8, "launcher", "launcher", 95, tLow);
@@ -2599,30 +2694,30 @@ function _predOnProjAdd(shooterId, projType, templateName, tSec) {
 		// LAT / RPG launcher
 		_predAddRawEvent(shooterId, tSec, 3.0, 1.3, "launcher", "launcher", 95, tLow);
 	} else if (projType === 38) {
-		// Frag grenade
-		_predAddRawEvent(shooterId, tSec, 1.8, 0.8, "frag", "grenade", 90, tLow);
+		// Frag grenade: pull out + wind-up BEFORE ProjAdd, mid-swing release AT tSec, follow-through after
+		_predAddRawEvent(shooterId, tSec, 2.4, 0.70, "frag", "grenade", 90, tLow);
 	} else if (projType === 39 || projType === 41) {
 		// Handheld smoke grenade (exclude vehicle M82 / mortar / artillery smoke)
 		if (tLow.includes("m82") || tLow.includes("smokelauncher") || tLow.includes("mortar") || tLow.includes("artillery") || tLow.includes("120mm") || tLow.includes("155mm") || tLow.includes("81mm")) {
 			return;
 		}
-		_predAddRawEvent(shooterId, tSec, 1.8, 0.8, "smoke", "grenade", 90, tLow);
+		_predAddRawEvent(shooterId, tSec, 2.4, 0.70, "smoke", "grenade", 90, tLow);
 	} else if (projType === 1 || projType === 3) {
-		_predAddRawEvent(shooterId, tSec, 3.0, 1.0, "mine_at", "item_hold", 90, tLow);
+		_predAddRawEvent(shooterId, tSec, 2.6, 0.85, "mine_at", "mine", 90, tLow);
 	} else if (projType === 2) {
-		_predAddRawEvent(shooterId, tSec, 3.0, 1.0, "mine_ap", "item_hold", 90, tLow);
+		_predAddRawEvent(shooterId, tSec, 2.6, 0.85, "mine_ap", "mine", 90, tLow);
 	} else if (projType === 4) {
-		_predAddRawEvent(shooterId, tSec, 3.0, 1.0, "claymore", "item_hold", 90, tLow);
+		_predAddRawEvent(shooterId, tSec, 2.6, 0.85, "claymore", "mine", 90, tLow);
 	} else if (projType === 5 || projType === 6) {
 		const isIed = tLow.includes("ied") || tLow.includes("insrg") || tLow.includes("cellphone");
-		_predAddRawEvent(shooterId, tSec, 3.0, 1.0, isIed ? "ied" : "c4", "item_hold", 90, tLow);
+		_predAddRawEvent(shooterId, tSec, 2.6, 0.85, isIed ? "ied" : "c4", "c4", 90, tLow);
 	}
 }
 
 function _predOnRevive(medicId, revivedId, tSec) {
 	const medic = AllPlayers[medicId];
 	if (!_predIsOnFootAlive(medic)) return;
-	_predAddRawEvent(medicId, tSec, 4.0, 0.8, "epipen", "item_hold", 95, "epipen");
+	_predAddRawEvent(medicId, tSec, 3.8, 0.55, "epipen", "epipen", 95, "epipen");
 }
 
 function _predOnPlayerHealthGain(player, oldH, newH, tSec) {
@@ -2667,9 +2762,31 @@ function _predOnPlayerHealthGain(player, oldH, newH, tSec) {
 	if (!anyMedicWithin6m && delta >= 8) {
 		const moved = _predMovedDistance(player.id, tSec, 3.0);
 		if (moved <= 4.0) {
-			_predAddRawEvent(player.id, tSec, 3.5, 0.7, "dressing", "item_hold", 70, "");
+			_predAddRawEvent(player.id, tSec, 3.5, 0.7, "dressing", "dressing", 70, "");
 		}
 	}
+}
+
+// Resolve authentic PR kit build capability:
+//   - Rifleman / Assault / Breacher / LAT / AR -> { t: "shovel", g: "shovel" } (digs with shovel)
+//   - Combat Engineer (`*_engineer`) -> { t: "wrench", g: "item_hold" } (pulls out pouch/wrench, no shovel swing)
+//   - Medic / Officer / Sniper / Pilot / Unarmed -> null (no shovel or wrench in PR!)
+function _predResolveKitBuildTool(player) {
+	if (!player) return null;
+	const kLow = (player.kit || "").toLowerCase().trim();
+	if (typeof SOLDIER_LOADOUT_DB !== "undefined" && SOLDIER_LOADOUT_DB && SOLDIER_LOADOUT_DB.kitMap && SOLDIER_LOADOUT_DB.kitMap[kLow]) {
+		const bt = SOLDIER_LOADOUT_DB.kitMap[kLow][5];
+		if (bt === 1) return { t: "shovel", g: "shovel" };
+		if (bt === 2) return { t: "wrench", g: "item_hold" };
+		if (bt === 0) return null;
+	}
+	if (!kLow || _predIsMedicKit(kLow) || kLow.includes("officer") || kLow.includes("commander") || kLow.includes("sniper") || kLow.includes("pilot") || kLow.includes("unarmed") || kLow.includes("civilian")) {
+		return null;
+	}
+	if (kLow.includes("engineer")) {
+		return { t: "wrench", g: "item_hold" };
+	}
+	return { t: "shovel", g: "shovel" };
 }
 
 function _predOnVehicleHealthChange(veh, oldH, newH, tSec) {
@@ -2685,6 +2802,8 @@ function _predOnVehicleHealthChange(veh, oldH, newH, tSec) {
 	for (const pid in AllPlayers) {
 		const p = AllPlayers[pid];
 		if (!_predIsOnFootAlive(p)) continue;
+		const tool = _predResolveKitBuildTool(p);
+		if (!tool) continue;
 		if (isBuild) {
 			if (veh.team && p.team && p.team !== veh.team) continue;
 		} else {
@@ -2694,38 +2813,176 @@ function _predOnVehicleHealthChange(veh, oldH, newH, tSec) {
 		if (Math.abs((p.Y || 0) - (veh.Y || 0)) > 4.0) continue;
 		const d = Math.hypot(p.X - veh.X, p.Z - veh.Z);
 		if (d <= maxDist) {
-			candidates.push({ id: p.id, d: d });
+			candidates.push({ id: p.id, d: d, tool: tool });
 		}
 	}
 	if (candidates.length === 0) return;
 	candidates.sort((a, b) => a.d - b.d);
 	const limit = Math.min(5, candidates.length);
 	for (let i = 0; i < limit; i++) {
-		_predAddRawEvent(candidates[i].id, tSec, 1.8, 1.5, "shovel", "shovel", 65, "");
+		const c = candidates[i];
+		_predAddRawEvent(c.id, tSec, 1.8, 1.5, c.tool.t, c.tool.g, 65, "");
+	}
+}
+
+function _predOnKill(attacker, weaponName, tSec) {
+	if (!_predIsOnFootAlive(attacker) || !weaponName) return;
+	const wLow = String(weaponName).toLowerCase().trim();
+	if (!wLow) return;
+
+	// Skip vehicle weapons, launchers, grenades & mines (already handled by _predOnProjAdd or vehicle mounts)
+	if (/_(tnk|ifv|apc|ahe|the|jet|shp|air)_|120mm|125mm|105mm|30mm|25mm|mortar|artillery|bomb|jdam|gbu|fab|tow|kornet|milan|rpg|at4|m72|m136|sraw|eryx|stinger|igla|strela|grenade|hgr_|m67|f1_|rgd5|mine|claymore|c4_|ied/.test(wLow)) {
+		return;
+	}
+
+	// Skip if the kill weapon matches the soldier's primary weapon
+	const kitLow = (attacker.kit || "").toLowerCase().trim();
+	if (typeof SOLDIER_LOADOUT_DB !== "undefined" && SOLDIER_LOADOUT_DB && SOLDIER_LOADOUT_DB.kitMap && SOLDIER_LOADOUT_DB.kitMap[kitLow]) {
+		const prim = String(SOLDIER_LOADOUT_DB.kitMap[kitLow][3] || "").toLowerCase();
+		if (prim && (wLow === prim || wLow.includes(prim) || prim.includes(wLow))) {
+			return;
+		}
+	}
+
+	// 1. Knife / Bayonet melee kill
+	if (/kni_|knife|bayonet|kabar|km2000|dagger|machete|kukri|etool|spade/.test(wLow)) {
+		_predAddRawEvent(attacker.id, tSec, 2.0, 1.2, "knife", "knife", 92, wLow);
+		return;
+	}
+	// 2. Sidearm / Pistol kill
+	if (/pis_|pistol|\bm9\b|92fs|beretta|makarov|glock|usp|\bsig\b|p226|tt33|tokarev|colt1911|1911|qsz92|mp443|browning|luger|walther|webley|cz75|grach|\baps\b|\bpmm\b|fn57|hipower/.test(wLow)) {
+		_predAddRawEvent(attacker.id, tSec, 2.8, 1.8, "pistol", "pistol", 92, wLow);
+		return;
+	}
+	// 3. Breacher Shotgun or dedicated M79 GL kill
+	if (/sht_|shotgun|benelli|remington|m590|mossberg|m870|m1014|saiga|l128|trenchgun|spas|m79|hk69|milkor/.test(wLow)) {
+		_predAddRawEvent(attacker.id, tSec, 2.8, 1.8, "shotgun", "rifle", 92, wLow);
+	}
+}
+
+function _predIsHeavyEmplacement(vName) {
+	if (!vName) return false;
+	const n = vName.toLowerCase();
+	if (/_(jep|trk|apc|ifv|tnk|aav|atm|acv|ahe|the|jet|shp|bik)_|^boat_/.test(n)) return false;
+	return /deployable_tow|deployable_kornet|deployable_milan|deployable_hj8|deployable_spike|deployable_spg|deployable_zu23|deployable_stinger|deployable_djigit|deployable_mistral|deployable_mortar|deployable_pillbox|deployable_bunker|ats_|aas_|^tow_|^aa_|^at_/.test(n);
+}
+
+// Classify PR supply-carrying vehicles:
+//   - Large crate = 2 units (Logi truck: 2 large = 4u; Heavy Heli: 2 large = 4u; Medium Heli: 1 large = 2u)
+//   - Small crate = 1 unit  (Transport truck: 2 small = 2u; APC/IFV/Jeep/Light Heli: 1 small = 1u)
+function _predClassifySupplyVehicle(vName) {
+	if (!vName) return null;
+	const n = vName.toLowerCase();
+	if (n.includes("deployable") || n.includes("fixed_") || n.includes("stationary") || n.includes("rallypoint") || n.includes("crate") || n.includes("ammo_") || n.includes("fob") || n.includes("mortar") || n.includes("uav") || n.includes("grapplinghook")) {
+		return null;
+	}
+	if (/_trk_logistics|_logi|logistics|supply_truck/.test(n)) {
+		return { capUnits: 4, crateUnits: 2, isHeli: false, rearDist: 4.4 };
+	}
+	if (/_the_|_ahe_/.test(n)) {
+		if (/ch47|chinook|mi8|mi17|ch53|merlin|nh90|superpuma|puma|z8|eh101|sea_king/.test(n)) {
+			return { capUnits: 4, crateUnits: 2, isHeli: true, rearDist: 0.0 };
+		}
+		if (/mh6|ah6|littlebird|gazelle|oh58|kiowa|loach/.test(n)) {
+			return { capUnits: 1, crateUnits: 1, isHeli: true, rearDist: 0.0 };
+		}
+		if (/_the_|ka29|ka27|uh60|uh1|huey|lynx|ch146|bell|s70|mi24/.test(n)) {
+			return { capUnits: 2, crateUnits: 2, isHeli: true, rearDist: 0.0 };
+		}
+		return null;
+	}
+	if (/_trk_/.test(n)) {
+		return { capUnits: 2, crateUnits: 1, isHeli: false, rearDist: 4.2 };
+	}
+	if (/_apc_|_ifv_|_aav_|_jep_/.test(n)) {
+		return { capUnits: 1, crateUnits: 1, isHeli: false, rearDist: 3.6 };
+	}
+	return null;
+}
+
+function _predRecordSupplyVehicleSample(veh, tSec) {
+	if (!veh || !veh.name || isNaN(veh.X) || isNaN(veh.Z)) return;
+	let rec = _predSupplyVehTracks[veh.id];
+	if (!rec) {
+		const spec = _predClassifySupplyVehicle(veh.name);
+		if (!spec) return;
+		rec = {
+			id: veh.id,
+			team: veh.team || 0,
+			name: veh.name,
+			capUnits: spec.capUnits,
+			crateUnits: spec.crateUnits,
+			isHeli: spec.isHeli,
+			rearDist: spec.rearDist,
+			spawnX: veh.X,
+			spawnZ: veh.Z,
+			samples: []
+		};
+		_predSupplyVehTracks[veh.id] = rec;
+	}
+	if (veh.team && !rec.team) rec.team = veh.team;
+	const arr = rec.samples;
+	const prev = arr.length > 0 ? arr[arr.length - 1] : null;
+	if (prev && (tSec - prev.t) < 0.45) return;
+	let spd = 0.0;
+	if (prev) {
+		const dt = Math.max(0.05, tSec - prev.t);
+		spd = Math.hypot(veh.X - prev.x, veh.Z - prev.z) / dt;
+	}
+	arr.push({
+		t: tSec,
+		x: veh.X,
+		y: veh.Y || 0,
+		z: veh.Z,
+		rot: veh.rotation || 0,
+		spd: spd
+	});
+}
+
+function _predCheckFobSpawnConfirm(player, tSec) {
+	if (!player || isNaN(player.X) || isNaN(player.Z)) return;
+	for (const fid in _predActiveFobs) {
+		const f = _predActiveFobs[fid];
+		if (!f || (f.team && player.team && f.team !== player.team)) continue;
+		const d = Math.hypot(player.X - f.x, player.Z - f.z);
+		if (d <= 16.0 && f.progress < 0.50) {
+			f.progress = 0.55;
+			f.samples.push({ t: tSec, p: 0.55 });
+		}
 	}
 }
 
 function _predOnFobAdd(fob, tSec) {
 	if (!fob || isNaN(fob.X) || isNaN(fob.Z)) return;
-	// Register FOB so all friendly soldiers digging it up over the next ~38s hold shovels,
-	// and enemies digging it down prior to FoBRemove also hold shovels!
-	_predActiveFobs[fob.id] = {
+	const rec = {
 		id: fob.id,
 		team: fob.team,
 		x: fob.X,
 		y: fob.Y || 0,
 		z: fob.Z,
 		tAdd: tSec,
+		tRemove: Infinity,
+		progress: 0.0,
+		samples: [{ t: tSec, p: 0.0 }],
 		enemyCands: []
 	};
+	_predActiveFobs[fob.id] = rec;
+	_predFobRecords[fob.id] = rec;
+	const terrainFobY = (typeof heightmap !== "undefined" && heightmap && heightmap.initialized)
+		? heightmap.getHeightFromCoords(fob.X, fob.Z)
+		: (fob.Y || 0);
+	const fobYIsTerrainFallback = Math.abs((fob.Y || 0) - terrainFobY) <= 2.0;
 	for (const pid in AllPlayers) {
 		const p = AllPlayers[pid];
 		if (!_predIsOnFootAlive(p)) continue;
 		if (fob.team && p.team && p.team !== fob.team) continue;
-		if (Math.abs((p.Y || 0) - (fob.Y || 0)) > 4.0) continue;
+		const tool = _predResolveKitBuildTool(p);
+		if (!tool) continue;
+		const dy = Math.abs((p.Y || 0) - (fob.Y || 0));
+		if (dy > 7.5 && !(fobYIsTerrainFallback && (p.Y || 0) > terrainFobY + 2.5)) continue;
 		const d = Math.hypot(p.X - fob.X, p.Z - fob.Z);
 		if (d <= 9.5 && _predMovedDistance(p.id, tSec, 2.0) <= 4.0) {
-			_predAddRawEvent(p.id, tSec, 1.2, 1.6, "shovel", "shovel", 62, "");
+			_predAddRawEvent(p.id, tSec, 1.2, 1.6, tool.t, tool.g, 62, "");
 		}
 	}
 }
@@ -2733,13 +2990,15 @@ function _predOnFobAdd(fob, tSec) {
 function _predOnFobRemove(fobId, tSec) {
 	const rec = _predActiveFobs[fobId];
 	if (!rec) return;
-	// Commit buffered enemy shovel candidates from the 35s leading up to FOB destruction
+	rec.tRemove = tSec;
+	rec.progress = 0.0;
+	rec.samples.push({ t: tSec, p: 0.0 });
 	const cands = rec.enemyCands;
 	if (cands && cands.length > 0) {
 		for (let i = 0; i < cands.length; i++) {
 			const c = cands[i];
 			if (tSec - c.t <= 35.0) {
-				_predAddRawEvent(c.pid, c.t, 1.2, 1.5, "shovel", "shovel", 64, "");
+				_predAddRawEvent(c.pid, c.t, 1.2, 1.5, c.toolT, c.toolG, 64, "");
 			}
 		}
 	}
@@ -2748,26 +3007,46 @@ function _predOnFobRemove(fobId, tSec) {
 
 function _predTickFobShovels(tSec) {
 	if (tSec - _predLastFobScanT < 1.0) return;
+	const dtStep = Math.min(2.0, Math.max(0.5, (_predLastFobScanT > -5) ? (tSec - _predLastFobScanT) : 1.0));
 	_predLastFobScanT = tSec;
 	for (const fid in _predActiveFobs) {
 		const f = _predActiveFobs[fid];
 		if (!f) continue;
-		const buildingWindow = (tSec - f.tAdd <= 38.0);
+		const buildingWindow = (tSec - f.tAdd <= 48.0 || f.progress < 0.99);
+		let nFriendlyDig = 0;
+		let nEnemyDig = 0;
+		const terrainFobY = (typeof heightmap !== "undefined" && heightmap && heightmap.initialized)
+			? heightmap.getHeightFromCoords(f.x, f.z)
+			: f.y;
+		const fobYIsTerrainFallback = Math.abs(f.y - terrainFobY) <= 2.0;
 		for (const pid in AllPlayers) {
 			const p = AllPlayers[pid];
 			if (!_predIsOnFootAlive(p)) continue;
-			if (Math.abs((p.Y || 0) - f.y) > 4.0) continue;
+			const tool = _predResolveKitBuildTool(p);
+			if (!tool) continue;
+			const dy = Math.abs((p.Y || 0) - f.y);
+			if (dy > 7.5 && !(fobYIsTerrainFallback && (p.Y || 0) > terrainFobY + 2.5)) continue;
 			const d = Math.hypot(p.X - f.x, p.Z - f.z);
 			if (d > 9.5) continue;
 			if (_predMovedDistance(p.id, tSec, 2.0) > 3.5) continue;
 
 			if (buildingWindow && (!f.team || !p.team || p.team === f.team)) {
-				_predAddRawEvent(p.id, tSec, 1.0, 1.4, "shovel", "shovel", 60, "");
+				_predAddRawEvent(p.id, tSec, 1.0, 1.4, tool.t, tool.g, 60, "");
+				nFriendlyDig++;
 			} else if (f.team && p.team && p.team !== f.team) {
-				f.enemyCands.push({ pid: p.id, t: tSec });
+				f.enemyCands.push({ pid: p.id, t: tSec, toolT: tool.t, toolG: tool.g });
+				nEnemyDig++;
 			}
 		}
-		// Keep only recent 40s of enemy dig candidates to keep memory tiny
+		if (nFriendlyDig > 0 || nEnemyDig > 0) {
+			const prevP = f.progress;
+			// PR rule: 1 soldier builds FOB 0% -> 50% in ~18s (0.028/s); enemies dig down at ~0.032/s
+			const deltaP = (nFriendlyDig * 0.028 - nEnemyDig * 0.032) * dtStep;
+			f.progress = Math.max(0.0, Math.min(1.0, f.progress + deltaP));
+			if (Math.abs(f.progress - prevP) > 0.004) {
+				f.samples.push({ t: tSec, p: f.progress });
+			}
+		}
 		while (f.enemyCands.length > 0 && (tSec - f.enemyCands[0].t) > 40.0) {
 			f.enemyCands.shift();
 		}
@@ -2777,6 +3056,33 @@ function _predTickFobShovels(tSec) {
 function _predOnVehicleFirstPos(veh, tSec) {
 	if (!veh || !veh.name || isNaN(veh.X) || isNaN(veh.Z)) return;
 	const n = veh.name.toLowerCase();
+
+	// Record heavy deployable emplacements (TOW, AA, Mortar, Bunker) as +2 extra supply unit demands
+	// AND trigger digging/building animation for friendly builders right next to the newly placed structure (even on rooftops!)
+	if (_predIsHeavyEmplacement(n)) {
+		_predHeavyEmplacements.push({
+			id: veh.id,
+			team: veh.team || 0,
+			name: veh.name,
+			x: veh.X,
+			y: veh.Y || 0,
+			z: veh.Z,
+			tAdd: tSec
+		});
+		for (const pid in AllPlayers) {
+			const p = AllPlayers[pid];
+			if (!_predIsOnFootAlive(p)) continue;
+			if (veh.team && p.team && p.team !== veh.team) continue;
+			const tool = _predResolveKitBuildTool(p);
+			if (!tool) continue;
+			if (Math.abs((p.Y || 0) - (veh.Y || 0)) > 7.5) continue;
+			const d = Math.hypot(p.X - veh.X, p.Z - veh.Z);
+			if (d <= 8.5 && _predMovedDistance(p.id, tSec, 2.0) <= 3.5) {
+				_predAddRawEvent(p.id, tSec, 2.2, 3.8, tool.t, tool.g, 61, "");
+			}
+		}
+	}
+
 	const isAmmo = (n === "ammo_drop" || n.includes("ammo_drop") || n.includes("ammobag"));
 	const isGrapple = (n === "grapplinghookropecontainer" || n.includes("grapplinghook"));
 	if (!isAmmo && !isGrapple) return;
@@ -2800,9 +3106,9 @@ function _predOnVehicleFirstPos(veh, tSec) {
 	}
 	if (bestId != null) {
 		if (isAmmo) {
-			_predAddRawEvent(bestId, tSec, 1.5, 0.8, "ammokit", "item_hold", 65, "");
+			_predAddRawEvent(bestId, tSec, 1.8, 0.8, "ammokit", "item_hold", 65, "");
 		} else {
-			_predAddRawEvent(bestId, tSec, 2.0, 0.8, "grapplinghook", "item_hold", 70, "");
+			_predAddRawEvent(bestId, tSec, 2.5, 0.70, "grapplinghook", "grapple", 70, "");
 		}
 	}
 }
@@ -2882,10 +3188,13 @@ function finalizePredictiveTimeline() {
 			}
 			if (!best) continue;
 			const prev = merged.length > 0 ? merged[merged.length - 1] : null;
-			if (prev && Math.abs(prev.e - a) <= 0.02 && prev.t === best.t && prev.g === best.g && prev.n === best.n) {
+			const isContinuous = (best.t === "medikit" || best.t === "shovel" || best.t === "wrench" || best.t === "dressing");
+			const canMerge = prev && Math.abs(prev.e - a) <= 0.02 && prev.t === best.t && prev.g === best.g && prev.n === best.n
+				&& (isContinuous || Math.abs((prev.ev || 0) - (best.tEvent || 0)) <= 0.05);
+			if (canMerge) {
 				prev.e = b;
 			} else {
-				merged.push({ s: a, e: b, t: best.t, g: best.g, n: best.n });
+				merged.push({ s: a, e: b, t: best.t, g: best.g, n: best.n, ev: best.tEvent });
 			}
 		}
 
@@ -2896,12 +3205,814 @@ function finalizePredictiveTimeline() {
 	}
 
 	window.PlayerActionTimeline = timeline;
+	window.FobStateTimeline = _predFobRecords;
+	window.PredictedSupplyCrates = _solvePredictedSupplyCrates();
+	_finalizeAimTimelines();
+
 	_predRawEvents = {};
 	_predInterrupts = {};
 	_predPosHist = {};
 	_predActiveFobs = {};
+	_predFobRecords = {};
+	_predSupplyVehTracks = {};
+	_predHeavyEmplacements = [];
+	_predRawPlayerAims = {};
+	_predRawVehicleAims = {};
+	_predPendingProjAims = [];
+	_predPlayerDamageHist = {};
+	_predVehicleDamageHist = {};
 	return totalSegments;
 }
+
+function _predRecordPlayerDamage(playerId, delta, x, y, z, tSec) {
+	let arr = _predPlayerDamageHist[playerId];
+	if (!arr) { arr = []; _predPlayerDamageHist[playerId] = arr; }
+	arr.push({ t: tSec, delta: delta, x: x, y: y, z: z });
+	while (arr.length > 0 && (tSec - arr[0].t) > 7.5) arr.shift();
+}
+
+function _predRecordVehicleDamage(vehId, delta, x, y, z, tSec) {
+	let arr = _predVehicleDamageHist[vehId];
+	if (!arr) { arr = []; _predVehicleDamageHist[vehId] = arr; }
+	arr.push({ t: tSec, delta: delta, x: x, y: y, z: z });
+	while (arr.length > 0 && (tSec - arr[0].t) > 10.5) arr.shift();
+}
+
+function _predCollectPriorHits(histArr, tKill, maxLookbackSec, maxHits) {
+	const out = [];
+	if (histArr && histArr.length > 0) {
+		for (let i = 0; i < histArr.length; i++) {
+			const h = histArr[i];
+			const dt = tKill - h.t;
+			if (dt >= 0.16 && dt <= maxLookbackSec) {
+				// Avoid stacking duplicate shots closer than 0.16s
+				if (out.length === 0 || (h.t - out[out.length - 1]) >= 0.16) {
+					out.push(h.t);
+				}
+			}
+		}
+		while (out.length > maxHits) out.shift();
+	}
+	out.push(tKill);
+	return out;
+}
+
+// =========================================================================
+// Smooth Predictive Aiming & Multi-Shot Firing Engine (Infantry + Vehicles + 1PV)
+//   - Deliberate PR combat pacing (slow smooth S-curve acquisition, zero snapping!)
+//   - Infers multi-shot bursts from prior HP drops of victims & vehicles before death!
+//   - Covers BOTH Kills (`KILL` / `VEHICLE_DESTROYED`) AND Non-Kill Shots (`PROJ_ADD`)
+// =========================================================================
+// Returns true if weapon name is a tracked-projectile / ordnance weapon (already aimed via PROJ_ADD -> NEVER fake-aim on KILL!)
+function _predIsProjectileWeapon(wLow) {
+	if (!wLow) return false;
+	return /tow|kornet|milan|hj8|hj-8|spike|eryx|sraw|konkurs|metis|fagot|9m11|atgm|at3|at4|at5|at10|at13|at14|rpg|lat_|hat_|m72|m136|gustav|panzerfaust|matador|smaw|stinger|igla|strela|fn6|mistral|starstreak|gaskin|sam_|120mm|125mm|115mm|105mm|100mm|73mm|spg|hellfire|maverick|hydra|s5_|s8_|rocket|missile|m203|gp25|gp30|ag36|ugl|mortar|arty|artillery|155mm|bomb|jdam|gbu|fab|mine|claymore|c4_|ied|grenade|hgr_|m67|f1_|rgd5/.test(wLow);
+}
+
+// Returns true if weapon name is clearly direct-fire gunfire (rifle, MG, coax, autocannon, pistol, knife)
+function _predIsDirectFireWeapon(wLow) {
+	if (!wLow) return false;
+	return /coax|pkt|m240|m249|50cal|hmg|lmg|gpmg|20mm|25mm|30mm|rif_|ak|m16|m4|g3|fal|l85|famas|scar|sniper|pis_|pistol|kni_|knife|bayonet|shotgun|m870|benelli|saiga/.test(wLow);
+}
+
+// Returns true if this player or vehicle launched a tracked projectile recently (prevents double-aim/re-fire when projectile kills!)
+function _predHadRecentProjLaunch(shooterId, vehId, tSec, windowSec = 16.0) {
+	for (let i = _predPendingProjAims.length - 1; i >= 0; i--) {
+		const pa = _predPendingProjAims[i];
+		const dt = tSec - pa.tEv;
+		if (dt > windowSec) break;
+		if (dt >= -0.5 && (pa.shooterId === shooterId || (vehId >= 0 && pa.vehId === vehId))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function _predRecordKillAim(attacker, victim, weaponName, tSec) {
+	if (!attacker || !victim || !attacker.isAlive) return;
+	if (isNaN(attacker.X) || isNaN(attacker.Z) || isNaN(victim.X) || isNaN(victim.Z)) return;
+	const wLow = String(weaponName || "").toLowerCase();
+	// NEVER generate a fake gun-aim/re-fire on KILL for TOWs, HATs, LATs, AA, Tank main guns, mortars, mines, grenades, etc.!
+	if (_predIsProjectileWeapon(wLow)) return;
+
+	const onVeh = (attacker.vehicleid != null && attacker.vehicleid >= 0 && typeof AllVehicles !== "undefined" && AllVehicles[attacker.vehicleid]);
+	const vehId = onVeh ? attacker.vehicleid : -1;
+	if (onVeh) {
+		const vn = String(AllVehicles[vehId].name || "").toLowerCase();
+		if (/tow|kornet|milan|hj8|spike|spg|stinger|djigit|mistral|mortar/.test(vn)) return;
+	}
+	if (!_predIsDirectFireWeapon(wLow) && _predHadRecentProjLaunch(attacker.id, vehId, tSec, 16.0)) return;
+
+	const dx = victim.X - attacker.X;
+	const dz = victim.Z - attacker.Z;
+	const horiz = Math.hypot(dx, dz);
+	if (horiz < 1.5) return;
+
+	const srcY = onVeh ? ((AllVehicles[attacker.vehicleid].Y || attacker.Y || 0) + 2.0) : ((attacker.Y || 0) + 1.35);
+	const dstY = (victim.Y || 0) + 1.15; // Aim at chest height!
+	const rawPitchDeg = Math.atan2(dstY - srcY, horiz) * 180.0 / Math.PI;
+	const targetYawDeg = Math.atan2(dx, dz) * 180.0 / Math.PI;
+
+	const isKnife = /kni_|knife|bayonet|kabar|km2000/.test(wLow);
+	const fireTimes = isKnife
+		? [tSec]
+		: _predCollectPriorHits(_predPlayerDamageHist[victim.id], tSec, 6.0, 6);
+	const tFirstShot = fireTimes[0];
+
+	// Emit real muzzle flashes for any inferred prior hits in the same gunfight!
+	if (!isKnife && fireTimes.length > 1) {
+		for (let hi = 0; hi < fireTimes.length - 1; hi++) {
+			_fxRecordKillEffects(attacker, null, weaponName, targetYawDeg, fireTimes[hi]);
+		}
+	}
+
+	if (onVeh) {
+		const v = AllVehicles[attacker.vehicleid];
+		const vn = String(v.name || "").toLowerCase();
+		const isAA = /shilka|tunguska|zsu|zu23|stinger|djigit|mistral|gepard|vulcan|aa_/.test(vn);
+		const pitchDeg = Math.max(isAA ? -12.0 : -10.0, Math.min(isAA ? 55.0 : 28.0, rawPitchDeg));
+		if (!_predRawVehicleAims[v.id]) _predRawVehicleAims[v.id] = [];
+		_predRawVehicleAims[v.id].push({
+			tFirst: tFirstShot,
+			tEv: tSec,
+			fireTimes: fireTimes,
+			leadSec: 3.10,
+			holdSec: 0.70,
+			relaxSec: 1.70,
+			pitchDeg: pitchDeg,
+			yawDeg: targetYawDeg,
+			victimId: victim.id,
+			dstX: victim.X,
+			dstY: dstY,
+			dstZ: victim.Z,
+			minPitch: isAA ? -12.0 : -10.0,
+			maxPitch: isAA ? 55.0 : 28.0,
+			recoilMax: 1.6,
+			isKill: true
+		});
+	} else {
+		const pitchDeg = Math.max(-35.0, Math.min(42.0, rawPitchDeg));
+		if (!_predRawPlayerAims[attacker.id]) _predRawPlayerAims[attacker.id] = [];
+		_predRawPlayerAims[attacker.id].push({
+			tFirst: tFirstShot,
+			tEv: tSec,
+			fireTimes: fireTimes,
+			leadSec: isKnife ? 1.45 : 2.75,
+			holdSec: 0.65,
+			relaxSec: 1.60,
+			pitchDeg: pitchDeg,
+			yawDeg: targetYawDeg,
+			victimId: victim.id,
+			dstX: victim.X,
+			dstY: dstY,
+			dstZ: victim.Z,
+			minPitch: -35.0,
+			maxPitch: 42.0,
+			recoilMax: isKnife ? 0.5 : 1.8,
+			isKill: true
+		});
+	}
+}
+
+function _predRecordVehicleDestroyAim(attacker, destroyedVeh, tSec) {
+	if (!attacker || !destroyedVeh || !attacker.isAlive) return;
+	if (isNaN(attacker.X) || isNaN(attacker.Z) || isNaN(destroyedVeh.X) || isNaN(destroyedVeh.Z)) return;
+	const onVeh = (attacker.vehicleid != null && attacker.vehicleid >= 0 && typeof AllVehicles !== "undefined" && AllVehicles[attacker.vehicleid]);
+	const vehId = onVeh ? attacker.vehicleid : -1;
+	// If the attacker/vehicle launched a tracked projectile (TOW, Tank shell, HAT, LAT, AA, AIM-9), DO NOT fake-aim on destroy!
+	if (_predHadRecentProjLaunch(attacker.id, vehId, tSec, 16.0)) return;
+	if (onVeh) {
+		const vn = String(AllVehicles[vehId].name || "").toLowerCase();
+		if (/tow|kornet|milan|hj8|spike|spg|stinger|djigit|mistral|mortar|jet/.test(vn)) return;
+	}
+	const dx = destroyedVeh.X - attacker.X;
+	const dz = destroyedVeh.Z - attacker.Z;
+	const horiz = Math.hypot(dx, dz);
+	if (horiz < 3.0) return;
+
+	const srcY = onVeh ? ((AllVehicles[attacker.vehicleid].Y || attacker.Y || 0) + 2.0) : ((attacker.Y || 0) + 1.35);
+	const dstY = (destroyedVeh.Y || 0) + 1.4;
+	const rawPitchDeg = Math.atan2(dstY - srcY, horiz) * 180.0 / Math.PI;
+	const targetYawDeg = Math.atan2(dx, dz) * 180.0 / Math.PI;
+
+	const fireTimes = _predCollectPriorHits(_predVehicleDamageHist[destroyedVeh.id], tSec, 9.0, 6);
+	const tFirstShot = fireTimes[0];
+
+	if (onVeh) {
+		const v = AllVehicles[attacker.vehicleid];
+		const vn = String(v.name || "").toLowerCase();
+		const isAA = /shilka|tunguska|zsu|zu23|stinger|djigit|mistral|gepard|vulcan|aa_/.test(vn);
+		const pitchDeg = Math.max(isAA ? -12.0 : -10.0, Math.min(isAA ? 55.0 : 28.0, rawPitchDeg));
+		if (!_predRawVehicleAims[v.id]) _predRawVehicleAims[v.id] = [];
+		_predRawVehicleAims[v.id].push({
+			tFirst: tFirstShot,
+			tEv: tSec,
+			fireTimes: fireTimes,
+			leadSec: 3.10,
+			holdSec: 0.70,
+			relaxSec: 1.75,
+			pitchDeg: pitchDeg,
+			yawDeg: targetYawDeg,
+			victimId: null,
+			dstX: destroyedVeh.X,
+			dstY: dstY,
+			dstZ: destroyedVeh.Z,
+			minPitch: isAA ? -12.0 : -10.0,
+			maxPitch: isAA ? 55.0 : 28.0,
+			recoilMax: 2.0,
+			isKill: true
+		});
+	}
+}
+
+function _predRecordProjAim(projId, shooterId, projType, templateName, yaw, x, y, z, tSec) {
+	const ptype = projType | 0;
+	const tpl = String(templateName || "").toLowerCase();
+	// Exclude static mines, C4, IED, hand grenades, smoke, flares
+	if ((ptype >= 1 && ptype <= 6) || ptype === 38 || ptype === 39 || ptype === 41) return;
+	if (/smoke|smk|ugd|flare|decoy|chaff|m82|smokelauncher|bomb|jdam|gbu|fab/.test(tpl)) return;
+
+	const shooter = (typeof AllPlayers !== "undefined") ? AllPlayers[shooterId] : null;
+	if (!shooter || !shooter.isAlive) return;
+	const onVeh = (shooter.vehicleid != null && shooter.vehicleid >= 0 && typeof AllVehicles !== "undefined" && AllVehicles[shooter.vehicleid]);
+	const vehId = onVeh ? shooter.vehicleid : -1;
+	const vehName = onVeh ? String(AllVehicles[vehId].name || "").toLowerCase() : "";
+
+	_predPendingProjAims.push({
+		projId: projId,
+		shooterId: shooterId,
+		vehId: vehId,
+		vehName: vehName,
+		ptype: ptype,
+		tpl: tpl,
+		tEv: tSec,
+		yaw: yaw || 0,
+		x: x || 0,
+		y: y || 0,
+		z: z || 0
+	});
+
+	// Record AA / Air-to-Air missiles for Predictive Countermeasure Flares on helicopters & jets
+	const isAAMissile = (ptype === 35) || /stinger|igla|strela|fn6|starstreak|mistral|gaskin|sa19|sa13|sa9|sa7|sa18|aim9|aim120|sidewinder|amraam|r73|r77|aa11|aa12|pl5|pl8|magic|mica|python|aam_|sam_|_aa_missile|aa_missile/.test(tpl);
+	if (isAAMissile) {
+		_predRawAAMissiles.push({
+			projId: projId,
+			shooterId: shooterId,
+			shooterVehId: vehId,
+			tLaunch: tSec,
+			tpl: tpl
+		});
+	}
+}
+
+function _finalizeAimTimelines() {
+	// Resolve exact launch pitch & yaw directly from `_projRawSegs` (already populated during InitialParse!)
+	for (let i = 0; i < _predPendingProjAims.length; i++) {
+		const pa = _predPendingProjAims[i];
+		let pitchDeg = 0.0;
+		let yawDeg = pa.yaw;
+
+		const segs = (typeof _projRawSegs !== "undefined" && _projRawSegs) ? _projRawSegs[pa.projId] : null;
+		let flightDur = 0.0;
+		if (segs && segs.length > 0) {
+			// Find the segment starting closest to `pa.tEv`
+			let bestSeg = null;
+			let bestDt = 1.5;
+			for (let si = 0; si < segs.length; si++) {
+				const sg = segs[si];
+				if (!sg || !sg.pts || sg.pts.length < 2) continue;
+				const d = Math.abs(sg.pts[0].t - pa.tEv);
+				if (d < bestDt) {
+					bestDt = d;
+					bestSeg = sg;
+				}
+			}
+			if (bestSeg) {
+				const p0 = bestSeg.pts[0];
+				const pLast = bestSeg.pts[bestSeg.pts.length - 1];
+				flightDur = Math.max(0.0, Math.min(14.0, pLast.t - pa.tEv));
+				// Pick a point ~0.18..0.45s after launch so initial velocity vector is crisp
+				let p1 = bestSeg.pts[1];
+				for (let k = 1; k < bestSeg.pts.length; k++) {
+					p1 = bestSeg.pts[k];
+					if (p1.t - p0.t >= 0.18) break;
+				}
+				const dt = Math.max(0.05, p1.t - p0.t);
+				const dx = p1.x - p0.x;
+				const dz = p1.z - p0.z;
+				// Compensate half-interval gravity for ballistic rockets/shells so launch angle matches barrel elevation
+				const isGuided = (pa.ptype === 33 || pa.ptype === 34 || pa.ptype === 35 || /tow|kornet|milan|igla|stinger|sraw|eryx|konkurs|metis|hj8|spike/.test(pa.tpl));
+				const gravComp = isGuided ? 0.0 : (0.5 * 4.5 * dt * dt);
+				const dy = (p1.y - p0.y) + gravComp;
+				const horiz = Math.hypot(dx, dz);
+				if (horiz > 0.5) {
+					pitchDeg = Math.atan2(dy, horiz) * 180.0 / Math.PI;
+					yawDeg = Math.atan2(dx, dz) * 180.0 / Math.PI;
+				}
+			}
+		}
+
+		// SACLOS wire/laser-guided ATGMs (HATs, TOWs, Bradley, BMP-3, BMP-2, etc.): operator tracks the live missile until impact!
+		const isSaclosGuided = ((pa.ptype === 33 || pa.ptype === 34) ||
+			/tow|kornet|milan|hj8|hj-8|spike|eryx|sraw|konkurs|metis|fagot|9m11|atgm|at3|at5|at10|at13|at14/.test(pa.tpl))
+			&& flightDur > 0.25;
+
+		if (pa.vehId >= 0) {
+			const isAA = /shilka|tunguska|zsu|zu23|stinger|djigit|mistral|gepard|vulcan|aa_/.test(pa.vehName) || pa.ptype === 35;
+			const isMortar = /mortar/.test(pa.vehName) || pa.ptype === 37;
+			if (isMortar && Math.abs(pitchDeg) < 5.0) pitchDeg = 42.0;
+			const minP = isAA ? -12.0 : -15.0;
+			const maxP = (isAA || isMortar) ? 55.0 : 28.0;
+			const clampedPitch = Math.max(minP, Math.min(maxP, pitchDeg));
+			if (!_predRawVehicleAims[pa.vehId]) _predRawVehicleAims[pa.vehId] = [];
+			_predRawVehicleAims[pa.vehId].push({
+				tFirst: pa.tEv,
+				tEv: pa.tEv,
+				fireTimes: [pa.tEv],
+				leadSec: 2.90,
+				holdSec: isSaclosGuided ? (flightDur + 0.45) : 0.60,
+				relaxSec: 1.60,
+				pitchDeg: clampedPitch,
+				yawDeg: yawDeg,
+				victimId: null,
+				guidedProjId: isSaclosGuided ? pa.projId : null,
+				guidedEndT: isSaclosGuided ? (pa.tEv + flightDur) : 0.0,
+				minPitch: minP,
+				maxPitch: maxP,
+				recoilMax: (pa.ptype === 40 || pa.tpl.includes("120mm") || pa.tpl.includes("125mm")) ? 2.4 : 1.4,
+				isKill: false
+			});
+		} else {
+			// Infantry launcher / rocket shot (LAT, HAT, AA)
+			if (pa.ptype === 35 && pitchDeg < 8.0) pitchDeg = 22.0;
+			const clampedPitch = Math.max(-30.0, Math.min(45.0, pitchDeg));
+			if (!_predRawPlayerAims[pa.shooterId]) _predRawPlayerAims[pa.shooterId] = [];
+			_predRawPlayerAims[pa.shooterId].push({
+				tFirst: pa.tEv,
+				tEv: pa.tEv,
+				fireTimes: [pa.tEv],
+				leadSec: 2.75,
+				holdSec: isSaclosGuided ? (flightDur + 0.45) : 0.55,
+				relaxSec: 1.50,
+				pitchDeg: clampedPitch,
+				yawDeg: yawDeg,
+				victimId: null,
+				guidedProjId: isSaclosGuided ? pa.projId : null,
+				guidedEndT: isSaclosGuided ? (pa.tEv + flightDur) : 0.0,
+				minPitch: -30.0,
+				maxPitch: 45.0,
+				recoilMax: 2.2,
+				isKill: false
+			});
+		}
+	}
+
+	const finalizeMap = (rawMap) => {
+		const out = {};
+		for (const id in rawMap) {
+			const arr = rawMap[id];
+			if (!arr || arr.length === 0) continue;
+			arr.sort((a, b) => a.tEv - b.tEv);
+			out[id] = arr;
+		}
+		return out;
+	};
+
+	window.PlayerAimTimeline = finalizeMap(_predRawPlayerAims);
+	window.VehicleAimTimeline = finalizeMap(_predRawVehicleAims);
+}
+
+// Evaluate smooth S-curve aim state (ZERO snapping, natural yaw + pitch tracking of static/moving targets!)
+function _evalAimTrackAtTime(arr, curTimeSec, srcX, srcY, srcZ) {
+	if (!arr || arr.length === 0) return null;
+	let lo = 0, hi = arr.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (arr[mid].tEv + arr[mid].holdSec + arr[mid].relaxSec < curTimeSec) lo = mid + 1;
+		else hi = mid;
+	}
+
+	let sumW = 0.0;
+	let sumPitch = 0.0;
+	let sumSinYaw = 0.0;
+	let sumCosYaw = 0.0;
+	let maxW = 0.0;
+	let maxAdsW = 0.0;
+	let firePhase = -1.0;
+	let recoilDeg = 0.0;
+	const hasSrc = (srcX != null && srcZ != null && !isNaN(srcX) && !isNaN(srcZ));
+
+	for (let i = lo; i < arr.length; i++) {
+		const ev = arr[i];
+		const tFirst = (ev.tFirst != null) ? ev.tFirst : ev.tEv;
+		const tStart = tFirst - ev.leadSec;
+		if (tStart > curTimeSec) break;
+		const tHoldStart = tFirst - 0.25;
+		const tHoldEnd = ev.tEv + ev.holdSec;
+		const tEnd = tHoldEnd + ev.relaxSec;
+		if (curTimeSec > tEnd) continue;
+
+		let w = 0.0;
+		if (curTimeSec < tHoldStart) {
+			const u = Math.max(0.0, Math.min(1.0, (curTimeSec - tStart) / Math.max(0.25, tHoldStart - tStart)));
+			w = u * u * (3.0 - 2.0 * u); // Deliberate slow cubic Hermite S-curve target acquisition
+		} else if (curTimeSec <= tHoldEnd) {
+			w = 1.0;
+		} else {
+			const u = Math.max(0.0, Math.min(1.0, (curTimeSec - tHoldEnd) / Math.max(0.25, ev.relaxSec)));
+			w = 1.0 - (u * u * (3.0 - 2.0 * u)); // Slow deliberate relax
+		}
+
+		// Crisp normal-speed ADS weapon raise (~0.35s) at start, held steady at 1.0 throughout tracking & multi-shot burst,
+		// then lowered smoothly (~0.45s) at the very end of the relax window!
+		const adsRaiseDur = 0.35;
+		const adsLowerDur = Math.min(0.45, Math.max(0.25, ev.relaxSec * 0.5));
+		let adsW = 1.0;
+		if (curTimeSec < tStart + adsRaiseDur) {
+			const ua = Math.max(0.0, Math.min(1.0, (curTimeSec - tStart) / adsRaiseDur));
+			adsW = ua * ua * (3.0 - 2.0 * ua);
+		} else if (curTimeSec > tEnd - adsLowerDur) {
+			const ua = Math.max(0.0, Math.min(1.0, (curTimeSec - (tEnd - adsLowerDur)) / adsLowerDur));
+			adsW = 1.0 - (ua * ua * (3.0 - 2.0 * ua));
+		}
+		if (adsW > maxAdsW) maxAdsW = adsW;
+
+		// Live moving-target chest tracking during lead-in & multi-shot burst (`curTimeSec <= ev.tEv + 0.05`)!
+		// OR live SACLOS wire/laser-guided missile tracking (HAT, TOW, Bradley, BMP-3) from launch until impact!
+		let evPitch = ev.pitchDeg;
+		let evYaw = ev.yawDeg;
+		if (hasSrc && ev.guidedProjId != null && curTimeSec >= ev.tEv && typeof window.sampleProjTrack === "function") {
+			const sampleT = Math.min(curTimeSec, ev.guidedEndT || curTimeSec);
+			const mp = window.sampleProjTrack(ev.guidedProjId, sampleT);
+			if (mp && !isNaN(mp.x) && !isNaN(mp.z)) {
+				const dx = mp.x - srcX;
+				const dz = mp.z - srcZ;
+				const horiz = Math.hypot(dx, dz);
+				if (horiz > 2.0) {
+					evYaw = Math.atan2(dx, dz) * 180.0 / Math.PI;
+					if (srcY != null && !isNaN(srcY)) {
+						const rawP = Math.atan2((mp.y || 0) - srcY, horiz) * 180.0 / Math.PI;
+						evPitch = Math.max(ev.minPitch != null ? ev.minPitch : -30, Math.min(ev.maxPitch != null ? ev.maxPitch : 45, rawP));
+					}
+				}
+			}
+		} else if (hasSrc && ev.victimId != null) {
+			let tx = ev.dstX, ty = ev.dstY, tz = ev.dstZ;
+			if (curTimeSec <= ev.tEv + 0.05 && typeof AllPlayers !== "undefined" && AllPlayers[ev.victimId]) {
+				const vp = AllPlayers[ev.victimId];
+				if (vp && vp.isAlive) {
+					const lx = (typeof vp.getX === "function") ? vp.getX() : vp.X;
+					const ly = (typeof vp.getY === "function") ? vp.getY() : (vp.Y || 0);
+					const lz = (typeof vp.getZ === "function") ? vp.getZ() : vp.Z;
+					if (lx != null && !isNaN(lx) && lz != null && !isNaN(lz)) {
+						tx = lx;
+						ty = (ly || 0) + 1.15;
+						tz = lz;
+					}
+				}
+			}
+			const dx = tx - srcX;
+			const dz = tz - srcZ;
+			const horiz = Math.hypot(dx, dz);
+			if (horiz > 0.8) {
+				evYaw = Math.atan2(dx, dz) * 180.0 / Math.PI;
+				if (srcY != null && !isNaN(srcY)) {
+					const rawP = Math.atan2(ty - srcY, horiz) * 180.0 / Math.PI;
+					evPitch = Math.max(ev.minPitch != null ? ev.minPitch : -35, Math.min(ev.maxPitch != null ? ev.maxPitch : 42, rawP));
+				}
+			}
+		}
+
+		if (w > 0.001) {
+			sumW += w;
+			sumPitch += evPitch * w;
+			const yr = evYaw * Math.PI / 180.0;
+			sumSinYaw += Math.sin(yr) * w;
+			sumCosYaw += Math.cos(yr) * w;
+			if (w > maxW) maxW = w;
+		}
+
+		// Multi-shot firing impulses (fires at EACH inferred prior HP drop AND at final kill/launch!)
+		const shots = (ev.fireTimes && ev.fireTimes.length > 0) ? ev.fireTimes : [ev.tEv];
+		for (let si = 0; si < shots.length; si++) {
+			const fDt = curTimeSec - shots[si];
+			if (fDt >= -0.04 && fDt <= 0.28) {
+				const ph = Math.max(0.0, Math.min(1.0, (fDt + 0.04) / 0.32));
+				if (firePhase < 0 || ph < firePhase) firePhase = ph;
+				const kick = Math.sin(ph * Math.PI) * Math.pow(1.0 - ph, 0.55) * (ev.recoilMax || 1.6);
+				if (kick > recoilDeg) recoilDeg = kick;
+			}
+		}
+	}
+
+	if (maxW <= 0.001 && maxAdsW <= 0.001 && firePhase < 0) return null;
+	const pitchDeg = (sumW > 0.001) ? (sumPitch / sumW) * maxW : 0.0;
+	const targetYawDeg = (sumW > 0.001)
+		? (((Math.atan2(sumSinYaw, sumCosYaw) * 180.0 / Math.PI) % 360) + 360) % 360
+		: null;
+	return {
+		weight: maxW,
+		adsWeight: maxAdsW,
+		pitchDeg: pitchDeg,
+		pitchRad: pitchDeg * Math.PI / 180.0,
+		targetYawDeg: targetYawDeg,
+		firePhase: firePhase,
+		recoilDeg: recoilDeg
+	};
+}
+
+window.getPlayerAimState = function(playerId, curTimeSec, srcX, srcY, srcZ) {
+	const arr = window.PlayerAimTimeline && window.PlayerAimTimeline[playerId];
+	return _evalAimTrackAtTime(arr, curTimeSec, srcX, srcY, srcZ);
+};
+
+window.getVehicleAimState = function(vehId, curTimeSec, srcX, srcY, srcZ) {
+	const arr = window.VehicleAimTimeline && window.VehicleAimTimeline[vehId];
+	return _evalAimTrackAtTime(arr, curTimeSec, srcX, srcY, srcZ);
+};
+
+// Lookup interpolated FOB construction progress [0..1] (`< 0.50` = foundation only, `>= 0.50` = built!)
+window.getFobBuildProgress = function(fobId, curTimeSec) {
+	const rec = window.FobStateTimeline && window.FobStateTimeline[fobId];
+	if (!rec || !rec.samples || rec.samples.length === 0) return 1.0;
+	const s = rec.samples;
+	if (curTimeSec <= s[0].t) return s[0].p;
+	const last = s[s.length - 1];
+	if (curTimeSec >= last.t) return last.p;
+	let lo = 0, hi = s.length - 1;
+	while (lo + 1 < hi) {
+		const mid = (lo + hi) >> 1;
+		if (s[mid].t <= curTimeSec) lo = mid;
+		else hi = mid;
+	}
+	const a = s[lo], b = s[hi];
+	const span = b.t - a.t;
+	if (span <= 0.001) return b.p;
+	const u = (curTimeSec - a.t) / span;
+	return a.p + (b.p - a.p) * u;
+};
+
+// Solve PR Supply Crate Drops (1 small = 1 unit, 1 large = 2 units):
+//   - FOB requires >= 2 units (1 large OR 2 small) before FOB_ADD
+//   - Heavy Emplacement (TOW, AA, Mortar, Bunker) requires FOB + 2 extra units (4 total: 2 large, 1 large + 2 small, or 4 small)
+//   - Crates stay on the ground and disappear ONLY when their linked FOB is destroyed (`tRemove = fob.tRemove`)!
+function _solvePredictedSupplyCrates() {
+	const fobs = Object.values(_predFobRecords || {});
+	if (fobs.length === 0) return [];
+
+	const opFac = (typeof OpForTeam !== "undefined" ? String(OpForTeam || "") : "").toLowerCase();
+	const bluFac = (typeof BluForTeam !== "undefined" ? String(BluForTeam || "") : "").toLowerCase();
+	const insurgentFacs = ["hamas", "taliban", "meinsurgent", "fsa", "arf", "mil", "chechen90", "chinsurgent"];
+	const isInsurgentTeam = (team) => {
+		const fac = (team === 1) ? opFac : bluFac;
+		return insurgentFacs.includes(fac);
+	};
+
+	// 1. Build chronological supply demands: FOBs (2 units) + Heavy Emplacements (+2 extra -> 4 total in FOB sector)
+	const demands = [];
+	const fobSectorCap = {}; // fobId -> max required units already planned
+	for (let i = 0; i < fobs.length; i++) {
+		const f = fobs[i];
+		if (!f || isInsurgentTeam(f.team)) continue;
+		fobSectorCap[f.id] = 2;
+		demands.push({
+			kind: "fob",
+			fobId: f.id,
+			team: f.team,
+			x: f.x,
+			y: f.y || 0,
+			z: f.z,
+			tReq: f.tAdd,
+			tRemove: f.tRemove,
+			radius: 50.0, // PR exact rule: FOB can be built within 50m of supply crate(s)
+			targetSectorUnits: 2
+		});
+	}
+
+	const emps = (_predHeavyEmplacements || []).slice().sort((a, b) => a.tAdd - b.tAdd);
+	for (let i = 0; i < emps.length; i++) {
+		const emp = emps[i];
+		let bestFob = null;
+		let bestD = 165.0;
+		for (let j = 0; j < fobs.length; j++) {
+			const f = fobs[j];
+			if (!f || isInsurgentTeam(f.team)) continue;
+			if (emp.team && f.team && emp.team !== f.team) continue;
+			if (f.tAdd > emp.tAdd + 3.0 || f.tRemove < emp.tAdd) continue;
+			const d = Math.hypot(emp.x - f.x, emp.z - f.z);
+			if (d < bestD) {
+				bestD = d;
+				bestFob = f;
+			}
+		}
+		if (!bestFob) continue;
+		const prevCap = fobSectorCap[bestFob.id] || 2;
+		if (prevCap < 4) {
+			fobSectorCap[bestFob.id] = 4;
+			demands.push({
+				kind: "emplacement",
+				fobId: bestFob.id,
+				team: bestFob.team,
+				x: emp.x,
+				y: emp.y || bestFob.y || 0,
+				z: emp.z,
+				fobX: bestFob.x,
+				fobZ: bestFob.z,
+				tReq: emp.tAdd,
+				tRemove: bestFob.tRemove,
+				radius: 50.0, // PR exact rule: 2nd SuperFOB crate must be within 50m of the 1st crate / FOB!
+				targetSectorUnits: 4
+			});
+		}
+	}
+
+	demands.sort((a, b) => a.tReq - b.tReq);
+
+	// 2. Split each supplier vehicle track into trips (reloading to full capacity whenever returning near spawn/main)
+	const supplierTrips = [];
+	for (const vid in _predSupplyVehTracks) {
+		const tr = _predSupplyVehTracks[vid];
+		if (!tr || !tr.samples || tr.samples.length === 0) continue;
+		let tripIdx = 0;
+		let leftMain = false;
+		let curTrip = {
+			vehId: tr.id,
+			team: tr.team,
+			name: tr.name,
+			capUnits: tr.capUnits,
+			crateUnits: tr.crateUnits,
+			unitsLeft: tr.capUnits,
+			dropsMade: 0,
+			isHeli: tr.isHeli,
+			rearDist: tr.rearDist,
+			samples: []
+		};
+		for (let i = 0; i < tr.samples.length; i++) {
+			const s = tr.samples[i];
+			const dMain = Math.hypot(s.x - tr.spawnX, s.z - tr.spawnZ);
+			if (dMain > 150.0) leftMain = true;
+			if (leftMain && dMain < 110.0) {
+				if (curTrip.samples.length > 0) supplierTrips.push(curTrip);
+				tripIdx++;
+				leftMain = false;
+				curTrip = {
+					vehId: tr.id,
+					team: tr.team,
+					name: tr.name,
+					capUnits: tr.capUnits,
+					crateUnits: tr.crateUnits,
+					unitsLeft: tr.capUnits,
+					dropsMade: 0,
+					isHeli: tr.isHeli,
+					rearDist: tr.rearDist,
+					samples: []
+				};
+			}
+			curTrip.samples.push(s);
+		}
+		if (curTrip.samples.length > 0) supplierTrips.push(curTrip);
+	}
+
+	const crates = [];
+	let nextCrateId = 1;
+
+	// 3. Chronological greedy solver: satisfy each FOB (2u) and Heavy Emplacement (4u total) from real vehicle stops
+	for (let di = 0; di < demands.length; di++) {
+		const dem = demands[di];
+		let existingUnits = 0;
+		let firstFobCrate = null;
+		for (let ci = 0; ci < crates.length; ci++) {
+			const c = crates[ci];
+			if (c.fobId === dem.fobId && c.tDrop <= dem.tReq + 0.5 && c.tRemove > dem.tReq) {
+				existingUnits += c.units;
+				if (!firstFobCrate) firstFobCrate = c;
+			}
+		}
+		let deficit = dem.targetSectorUnits - existingUnits;
+		if (deficit <= 0) continue;
+
+		// Collect best stop/slow-pass sample per trip within lookback window `[tReq - 210s, tReq]`
+		const cands = [];
+		for (let ti = 0; ti < supplierTrips.length; ti++) {
+			const trip = supplierTrips[ti];
+			if (trip.unitsLeft <= 0) continue;
+			if (dem.team && trip.team && trip.team !== dem.team) continue;
+
+			let bestS = null;
+			let bestScore = Infinity;
+			for (let si = 0; si < trip.samples.length; si++) {
+				const s = trip.samples[si];
+				if (s.t > dem.tReq + 0.5 || s.t < dem.tReq - 210.0) continue;
+				const dFob = (dem.fobX != null) ? Math.hypot(s.x - dem.fobX, s.z - dem.fobZ) : Math.hypot(s.x - dem.x, s.z - dem.z);
+				// PR exact rule: FOB must be within 50m of crate(s), and 2nd SuperFOB crate must be within 50m of the 1st crate!
+				if (firstFobCrate) {
+					const dFirst = Math.hypot(s.x - firstFobCrate.x, s.z - firstFobCrate.z);
+					if (dFirst > 50.0) continue;
+				}
+				if (dFob > dem.radius) continue;
+				const dMin = dFob;
+
+				// Use height relative to the FOB / rooftop (NOT terrain!), so rooftop heli drops at +41m work cleanly!
+				// Also never reject by speed — crates drop vertically regardless of helicopter/logi speed.
+				const relAlt = Math.max(0.0, s.y - dem.y);
+				if (trip.isHeli && relAlt > 125.0) continue;
+
+				const spdPenalty = trip.isHeli ? (s.spd * 0.45 + relAlt * 0.65) : (s.spd * 1.4);
+				const timePenalty = (dem.tReq - s.t) * 0.25;
+				const score = dMin + spdPenalty + timePenalty;
+				if (score < bestScore) {
+					bestScore = score;
+					bestS = s;
+				}
+			}
+			if (bestS) {
+				// Slightly prefer dedicated large-crate vehicles (logi/heli) when needing >= 2 units
+				const prefBonus = (deficit >= 2 && trip.crateUnits >= 2) ? -14.0 : 0.0;
+				cands.push({ trip: trip, sample: bestS, score: bestScore + prefBonus });
+			}
+		}
+
+		cands.sort((a, b) => a.score - b.score);
+
+		// Allocate crates from highest-ranked trips (a Logi/Heavy Heli with 4u can drop 2 large crates if needed!)
+		let safety = 0;
+		while (deficit > 0 && cands.length > 0 && safety++ < 12) {
+			let picked = null;
+			for (let ci = 0; ci < cands.length; ci++) {
+				if (cands[ci].trip.unitsLeft > 0) {
+					picked = cands[ci];
+					break;
+				}
+			}
+			if (!picked) break;
+
+			const trip = picked.trip;
+			const s = picked.sample;
+			const dropUnits = Math.min(trip.crateUnits, trip.unitsLeft);
+			const dropIdx = trip.dropsMade;
+			trip.unitsLeft -= dropUnits;
+			trip.dropsMade += 1;
+			deficit -= dropUnits;
+
+			const rad = (s.rot || 0) * Math.PI / 180.0;
+			const fwdX = Math.sin(rad);
+			const fwdZ = Math.cos(rad);
+			const sideX = fwdZ;
+			const sideZ = -fwdX;
+			const lateralOff = (dropIdx === 0) ? 0.0 : ((dropIdx % 2 === 1 ? 1.0 : -1.0) * 2.4);
+
+			const cx = s.x - fwdX * trip.rearDist + sideX * lateralOff;
+			const cz = s.z - fwdZ * trip.rearDist + sideZ * lateralOff;
+			const terrainY = (typeof heightmap !== "undefined" && heightmap && heightmap.initialized)
+				? heightmap.getHeightFromCoords(cx, cz)
+				: (dem.y || 0);
+			// Support rooftop FOBs: if FOB is elevated above terrain, keep crate landing altitude at rooftop level!
+			const estSurfaceY = (dem.y > terrainY + 2.0) ? dem.y : terrainY;
+			// Physical vertical drop from vehicle altitude (heli belly or logi bed) down to rooftop/terrain!
+			const dropStartY = trip.isHeli
+				? Math.max(estSurfaceY + 1.2, s.y - 1.5)
+				: Math.max(estSurfaceY + 0.8, s.y + 0.4);
+			const tDrop = Math.max(0.0, Math.min(dem.tReq - 0.4, s.t + dropIdx * 1.4));
+
+			crates.push({
+				id: nextCrateId++,
+				fobId: dem.fobId,
+				team: dem.team,
+				units: dropUnits, // 2 = large crate, 1 = small crate
+				size: (dropUnits >= 2) ? "large" : "small",
+				x: cx,
+				y: estSurfaceY,
+				fobY: dem.y || 0,
+				fobX: dem.x,
+				fobZ: dem.z,
+				z: cz,
+				rot: s.rot || 0,
+				isAirDrop: !!trip.isHeli,
+				dropStartY: dropStartY,
+				tDrop: tDrop,
+				tRemove: dem.tRemove, // Stays visible until FOB is destroyed!
+				sourceVehId: trip.vehId,
+				sourceVehName: trip.name
+			});
+		}
+	}
+
+	crates.sort((a, b) => a.tDrop - b.tDrop);
+	return crates;
+}
+
+window.getActivePredictedCrates = function(curTimeSec) {
+	const arr = window.PredictedSupplyCrates;
+	if (!arr || arr.length === 0) return [];
+	const out = [];
+	for (let i = 0; i < arr.length; i++) {
+		const c = arr[i];
+		if (curTimeSec >= c.tDrop && curTimeSec < c.tRemove) {
+			out.push(c);
+		}
+	}
+	return out;
+};
 
 window.getPlayerActionAtTime = function(playerId, timeSec) {
 	const tl = window.PlayerActionTimeline;
@@ -3392,9 +4503,247 @@ function finalizePreSimulatedTracks() {
 	window.VehicleMotionTracks = vehTracks;
 	window.JetFlightTracks = vehTracks;
 	window.ProjMotionTracks = projTracks;
+	_finalizePredictedFlares();
 	_vehRawSegs = {};
 	_projRawSegs = {};
 	return { vehSegs: vehSegCount, projSegs: projSegCount };
+}
+
+// =============================================================================
+// Predictive Countermeasure Flares Solver (Helicopters & Jets vs AA Missiles)
+// =============================================================================
+// - When an AA / Air-to-Air missile heads toward a flying aircraft:
+//   * If aircraft survived untouched -> quick pilot reaction, full burst of 5 flares!
+//     (Middle flare intercepts/decoys the missile if it terminates near the aircraft.)
+//   * If aircraft was hit/destroyed -> delayed late reaction (missile already too close!).
+function _finalizePredictedFlares() {
+	const bursts = [];
+	const flares = [];
+	const vehTracks = window.VehicleMotionTracks || {};
+	const projTracks = window.ProjMotionTracks || {};
+	if (!_predRawAAMissiles || _predRawAAMissiles.length === 0) {
+		window.PredictedFlareBursts = bursts;
+		window.PredictedFlares = flares;
+		return;
+	}
+
+	// Collect flying vehicle IDs (helicopters & jets)
+	const airVehIds = [];
+	for (const vid in vehTracks) {
+		const segs = vehTracks[vid];
+		if (!segs || segs.length === 0) continue;
+		const m = segs[0].mode;
+		if (m === "heli" || m === "jet") {
+			airVehIds.push({ id: Number(vid), mode: m });
+		}
+	}
+	if (airVehIds.length === 0) {
+		window.PredictedFlareBursts = bursts;
+		window.PredictedFlares = flares;
+		return;
+	}
+
+	const lastBurstByVeh = {};
+	const sortedMissiles = _predRawAAMissiles.slice().sort((a, b) => a.tLaunch - b.tLaunch);
+
+	for (let mi = 0; mi < sortedMissiles.length; mi++) {
+		const ms = sortedMissiles[mi];
+		const pSegs = projTracks[ms.projId];
+		if (!pSegs || pSegs.length === 0) continue;
+
+		// Find projectile segment starting closest to `ms.tLaunch`
+		let pSeg = pSegs[0];
+		let bestDt = Math.abs(pSeg.tStart - ms.tLaunch);
+		for (let si = 1; si < pSegs.length; si++) {
+			const d = Math.abs(pSegs[si].tStart - ms.tLaunch);
+			if (d < bestDt) { bestDt = d; pSeg = pSegs[si]; }
+		}
+		const tLaunch = pSeg.tStart;
+		const tEnd = pSeg.tEnd;
+		const dur = tEnd - tLaunch;
+		if (dur < 0.25) continue;
+
+		const nP = pSeg.t.length;
+		const pStart = { x: pSeg.x[0], y: pSeg.y[0], z: pSeg.z[0] };
+		const pEnd = { x: pSeg.x[nP - 1], y: pSeg.y[nP - 1], z: pSeg.z[nP - 1] };
+
+		// Find targeted flying vehicle (closest approach & closing trajectory)
+		let bestVeh = null;
+		let bestMinDist = 1e9;
+		let bestTClosest = tEnd;
+
+		for (let ai = 0; ai < airVehIds.length; ai++) {
+			const av = airVehIds[ai];
+			if (av.id === ms.shooterVehId) continue; // Never flare at own missile
+			const aInit = window.sampleVehicleTrack(av.id, tLaunch);
+			if (!aInit) continue;
+			const initDist = Math.hypot(aInit.x - pStart.x, aInit.y - pStart.y, aInit.z - pStart.z);
+			if (initDist < 5.0 || initDist > 2200.0) continue;
+
+			let minDist = initDist;
+			let tClosest = tLaunch;
+			const samples = 10;
+			for (let s = 1; s <= samples; s++) {
+				const ts = tLaunch + (s / samples) * dur;
+				const ps = window.sampleProjTrack(ms.projId, ts);
+				const as = window.sampleVehicleTrack(av.id, ts);
+				if (!ps || !as) continue;
+				const d = Math.hypot(as.x - ps.x, as.y - ps.y, as.z - ps.z);
+				if (d < minDist) {
+					minDist = d;
+					tClosest = ts;
+				}
+			}
+
+			const maxThreatDist = (av.mode === "jet") ? 145.0 : 95.0;
+			if (minDist < maxThreatDist && minDist < initDist * 0.78 && minDist < bestMinDist) {
+				bestMinDist = minDist;
+				bestVeh = av;
+				bestTClosest = tClosest;
+			}
+		}
+
+		if (!bestVeh) continue;
+
+		// Check if this aircraft was destroyed or significantly damaged by this AA missile
+		let tDestroy = null;
+		const dArr = _predVehDestroyTimes[bestVeh.id];
+		if (dArr) {
+			for (let di = 0; di < dArr.length; di++) {
+				if (dArr[di] >= tEnd - 1.2 && dArr[di] <= tEnd + 2.5) {
+					tDestroy = dArr[di];
+					break;
+				}
+			}
+		}
+		let tookDamage = false;
+		const dmgArr = _predVehicleDamageHist[bestVeh.id];
+		if (dmgArr) {
+			for (let di = 0; di < dmgArr.length; di++) {
+				const rec = dmgArr[di];
+				if (rec.t >= tEnd - 0.8 && rec.t <= tEnd + 1.5 && rec.drop >= 18) {
+					tookDamage = true;
+					break;
+				}
+			}
+		}
+		const wasHit = (tDestroy !== null) || tookDamage;
+		const success = !wasHit;
+
+		// Compute flare reaction timing:
+		// * Success (survived): immediate reaction right after launch -> full burst of 5 flares!
+		// * Hit / Destroyed: delayed reaction when missile is already right on top of the aircraft!
+		let tBurstStart;
+		if (success) {
+			tBurstStart = Math.min(tLaunch + 0.45, tLaunch + dur * 0.25);
+			tBurstStart = Math.max(tLaunch + 0.16, Math.min(tEnd - 0.60, tBurstStart));
+		} else {
+			tBurstStart = Math.max(tLaunch + dur * 0.74, tEnd - 0.34);
+		}
+
+		// Prevent duplicate overlapping flare bursts on the same aircraft within 1.2s
+		if (lastBurstByVeh[bestVeh.id] != null && Math.abs(tBurstStart - lastBurstByVeh[bestVeh.id]) < 1.2) {
+			continue;
+		}
+		lastBurstByVeh[bestVeh.id] = tBurstStart;
+
+		const isJet = (bestVeh.mode === "jet");
+		const flareCount = 5;
+		const spacing = 0.17;
+		const drag = isJet ? 0.72 : 0.62;
+		const gravity = -5.4;
+		const burstFlares = [];
+
+		// If missile was successfully decoyed near the aircraft, middle flare (idx=2) catches it!
+		const canIntercept = success && bestMinDist < 75.0 && (tEnd > tBurstStart + spacing * 2 + 0.15);
+
+		for (let k = 0; k < flareCount; k++) {
+			const tk = tBurstStart + k * spacing;
+			if (tDestroy !== null && tk > tDestroy + 0.12) break; // Aircraft destroyed mid-burst!
+			const pose = window.sampleVehicleTrack(bestVeh.id, tk);
+			if (!pose) continue;
+			const pPrev = window.sampleVehicleTrack(bestVeh.id, Math.max(0, tk - 0.10));
+			const pNext = window.sampleVehicleTrack(bestVeh.id, tk + 0.10);
+			let avx = 0, avy = 0, avz = 0;
+			if (pPrev && pNext) {
+				avx = (pNext.x - pPrev.x) / 0.20;
+				avy = (pNext.y - pPrev.y) / 0.20;
+				avz = (pNext.z - pPrev.z) / 0.20;
+			}
+
+			const yawRad = (pose.yaw || 0);
+			const fwdX = Math.sin(yawRad), fwdZ = Math.cos(yawRad);
+			const rightX = Math.cos(yawRad), rightZ = -Math.sin(yawRad);
+			const side = (k % 2 === 0) ? 1.0 : -1.0;
+
+			// Eject from belly/tail countermeasure dispensers alternating left/right
+			const x0 = pose.x - fwdX * (isJet ? 3.2 : 2.2) + rightX * side * (isJet ? 1.4 : 1.0);
+			const y0 = pose.y - (isJet ? 0.8 : 1.1);
+			const z0 = pose.z - fwdZ * (isJet ? 3.2 : 2.2) + rightZ * side * (isJet ? 1.4 : 1.0);
+
+			const latSpd = (isJet ? 22.0 : 12.5) + ((k * 3.7) % 4.5);
+			const backSpd = isJet ? 12.0 : 7.0;
+			let vx = avx * 0.55 - fwdX * backSpd + rightX * side * latSpd;
+			let vy = avy * 0.40 - (isJet ? 5.5 : 3.8) - (k % 3) * 0.9;
+			let vz = avz * 0.55 - fwdZ * backSpd + rightZ * side * latSpd;
+
+			let durFlare = 3.8;
+			let interceptedAt = null;
+			if (canIntercept && k === 2) {
+				// Solve exact ejection velocity so flare #3 passes right through `pEnd` at `tEnd`!
+				const dtHit = tEnd - tk;
+				if (dtHit > 0.15 && dtHit < 3.4) {
+					const df = (1.0 - Math.exp(-drag * dtHit)) / drag;
+					const reqVx = (pEnd.x - x0) / df;
+					const reqVy = (pEnd.y - y0 - 0.5 * gravity * dtHit * dtHit) / df;
+					const reqVz = (pEnd.z - z0) / df;
+					if (Math.hypot(reqVx, reqVy, reqVz) < (isJet ? 130.0 : 55.0)) {
+						vx = reqVx;
+						vy = reqVy;
+						vz = reqVz;
+						interceptedAt = tEnd;
+						durFlare = dtHit; // Flare consumed on AA warhead detonation!
+					}
+				}
+			}
+
+			const flObj = {
+				vehId: bestVeh.id,
+				projId: ms.projId,
+				isJet: isJet,
+				success: success,
+				t0: tk,
+				dur: durFlare,
+				x0: x0, y0: y0, z0: z0,
+				vx: vx, vy: vy, vz: vz,
+				drag: drag,
+				g: gravity,
+				interceptedAt: interceptedAt,
+				seed: (bestVeh.id * 31.7 + mi * 17.3 + k * 5.9)
+			};
+			flares.push(flObj);
+			burstFlares.push(flObj);
+		}
+
+		if (burstFlares.length > 0) {
+			bursts.push({
+				vehId: bestVeh.id,
+				mode: bestVeh.mode,
+				projId: ms.projId,
+				tLaunch: tLaunch,
+				tEnd: tEnd,
+				tBurstStart: tBurstStart,
+				reactionDelay: +(tBurstStart - tLaunch).toFixed(2),
+				flareCount: burstFlares.length,
+				success: success,
+				intercepted: burstFlares.some((f) => f.interceptedAt != null)
+			});
+		}
+	}
+
+	flares.sort((a, b) => a.t0 - b.t0);
+	window.PredictedFlareBursts = bursts;
+	window.PredictedFlares = flares;
 }
 function finalizeJetFlightTracks() { return finalizePreSimulatedTracks().vehSegs; }
 
@@ -3558,3 +4907,377 @@ $(() =>
 	
 	messageHandlers[MESSAGETYPE.TICK] = message_Tick
 })
+
+// =============================================================================
+// Deterministic Soldier Ragdoll Timeline & Vehicle Wreck Lifecycle (PR Rules)
+// =============================================================================
+var PlayerDeathTimeline = {};
+var VehicleWreckEvents = [];
+var ExplosiveDetonations = [];
+var DemoExplosionEvents = [];
+var DemoLaunchEvents = [];
+var DemoMuzzleEvents = [];
+var _wreckTimelineInitStamp = -1;
+
+function _ensureWreckTimelinesFresh() {
+	const stamp = (typeof DemoStartTime !== "undefined" && DemoStartTime) ? DemoStartTime : 0;
+	if (_wreckTimelineInitStamp !== stamp) {
+		_wreckTimelineInitStamp = stamp;
+		PlayerDeathTimeline = {};
+		VehicleWreckEvents = [];
+		ExplosiveDetonations = [];
+		DemoExplosionEvents = [];
+		DemoLaunchEvents = [];
+		DemoMuzzleEvents = [];
+	}
+}
+
+function _fxBsearchWindow(arr, curTimeSec, maxLookbackSec) {
+	if (!arr || arr.length === 0) return [];
+	const minT = curTimeSec - maxLookbackSec;
+	let lo = 0, hi = arr.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (arr[mid].t < minT) lo = mid + 1;
+		else hi = mid;
+	}
+	const out = [];
+	for (let i = lo; i < arr.length; i++) {
+		const ev = arr[i];
+		if (ev.t > curTimeSec) break;
+		out.push(ev);
+	}
+	return out;
+}
+
+function _fxRecordLaunch(shooterId, projType, templateName, yaw, x, y, z, tSec) {
+	_ensureWreckTimelinesFresh();
+	if (x == null || z == null || isNaN(x) || isNaN(z)) return;
+	const ptype = projType | 0;
+	const tpl = String(templateName || "").toLowerCase();
+	// Skip static mines/C4/IEDs (1..6), thrown hand grenades (38), and handheld smoke grenades
+	if ((ptype >= 1 && ptype <= 6) || ptype === 38) return;
+	if (ptype === 39 || ptype === 41 || tpl.includes("smoke") || tpl.includes("smk") || tpl.includes("ugd")) return;
+	if (tpl.includes("flare") || tpl.includes("decoy") || tpl.includes("chaff")) return;
+	const shooter = (typeof AllPlayers !== "undefined") ? AllPlayers[shooterId] : null;
+	const vehId = (shooter && shooter.vehicleid != null) ? shooter.vehicleid : -1;
+	DemoLaunchEvents.push({
+		t: tSec,
+		x: x,
+		y: y || 0,
+		z: z,
+		yaw: yaw || (shooter ? (shooter.rotation || 0) : 0),
+		type: ptype,
+		tpl: tpl,
+		shooterId: shooterId,
+		vehId: vehId,
+		seed: (((DemoLaunchEvents.length + 1) * 2654435761) ^ Math.round(tSec * 100)) >>> 0
+	});
+}
+
+function _fxRecordExplosion(x, y, z, projType, templateName, projId, tSec) {
+	_ensureWreckTimelinesFresh();
+	if (x == null || z == null || isNaN(x) || isNaN(z)) return;
+	const ptype = projType | 0;
+	const tpl = String(templateName || "").toLowerCase();
+	if (ptype === 39 || ptype === 41 || tpl.includes("smoke") || tpl.includes("smk") || tpl.includes("ugd")) return;
+	if (tpl.includes("flare") || tpl.includes("decoy") || tpl.includes("chaff") || tpl.includes("marker")) return;
+	DemoExplosionEvents.push({
+		t: tSec,
+		x: x,
+		y: y || 0,
+		z: z,
+		type: ptype,
+		tpl: tpl,
+		projId: projId || 0,
+		seed: (((DemoExplosionEvents.length + 1) * 2246822519) ^ Math.round(tSec * 100)) >>> 0
+	});
+}
+
+function _fxRecordKillEffects(attackerObj, victimObj, weaponName, shotYaw, tSec) {
+	_ensureWreckTimelinesFresh();
+	const w = String(weaponName || "").toLowerCase();
+	if (!w || w.includes("knife") || w.includes("bayonet") || w.includes("roadkill") || w.includes("bleed")) return;
+	if (attackerObj && attackerObj.X != null && !isNaN(attackerObj.X) && !w.includes("mine") && !w.includes("ied") && !w.includes("c4") && !w.includes("grenade") && !w.includes("m67") && !w.includes("f1")) {
+		DemoMuzzleEvents.push({
+			t: tSec,
+			x: attackerObj.X,
+			y: (attackerObj.Y || 0) + 1.15,
+			z: attackerObj.Z,
+			yaw: isFinite(shotYaw) ? shotYaw : (attackerObj.rotation || 0),
+			vehId: (attackerObj.vehicleid != null) ? attackerObj.vehicleid : -1,
+			w: w,
+			seed: (((DemoMuzzleEvents.length + 1) * 3266489917) ^ Math.round(tSec * 100)) >>> 0
+		});
+	}
+	// Direct-fire cannon / autocannon HE kills that don't always spawn a slow tracked projectile
+	if (victimObj && victimObj.X != null && !isNaN(victimObj.X)) {
+		if (w.includes("25mm") || w.includes("30mm") || w.includes("40mm") || w.includes("105mm") || w.includes("120mm") || w.includes("125mm") || w.includes("artillery")) {
+			const recent = DemoExplosionEvents.length > 0 ? DemoExplosionEvents[DemoExplosionEvents.length - 1] : null;
+			if (!recent || Math.abs(tSec - recent.t) > 0.25 || Math.hypot(victimObj.X - recent.x, victimObj.Z - recent.z) > 6.0) {
+				_fxRecordExplosion(victimObj.X, victimObj.Y || 0, victimObj.Z, 40, w, 0, tSec);
+			}
+		}
+	}
+}
+
+window.getDemoExplosionsInWindow = function(curTimeSec, maxLookbackSec) {
+	return _fxBsearchWindow(DemoExplosionEvents, curTimeSec, maxLookbackSec);
+};
+window.getDemoLaunchesInWindow = function(curTimeSec, maxLookbackSec) {
+	return _fxBsearchWindow(DemoLaunchEvents, curTimeSec, maxLookbackSec);
+};
+window.getDemoMuzzlesInWindow = function(curTimeSec, maxLookbackSec) {
+	return _fxBsearchWindow(DemoMuzzleEvents, curTimeSec, maxLookbackSec);
+};
+
+function _ragdollRecordDeath(playerId, playerObj, tSec) {
+	_ensureWreckTimelinesFresh();
+	let list = PlayerDeathTimeline[playerId];
+	if (!list) { list = []; PlayerDeathTimeline[playerId] = list; }
+	let hasDir = false, dirX = 0, dirZ = 0;
+	if (playerObj && playerObj._lastKillDirTick != null && Math.abs(tSec - playerObj._lastKillDirTick) <= 2.5) {
+		hasDir = true;
+		dirX = playerObj._lastKillDirX || 0;
+		dirZ = playerObj._lastKillDirZ || 0;
+	}
+	const seed = (((playerId + 1) * 73856093) ^ (Math.round(tSec * 100) * 19349663)) >>> 0;
+	list.push({
+		deathTimeSec: tSec,
+		reviveTimeSec: 1e9,
+		hasDir: hasDir,
+		dirX: dirX,
+		dirZ: dirZ,
+		seed: seed
+	});
+}
+
+function _ragdollRecordRevive(playerId, tSec) {
+	const list = PlayerDeathTimeline[playerId];
+	if (list && list.length > 0) {
+		const last = list[list.length - 1];
+		if (last.reviveTimeSec > tSec) last.reviveTimeSec = tSec;
+	}
+}
+
+window.getPlayerDeathState = function(playerId, curTimeSec) {
+	const list = PlayerDeathTimeline[playerId];
+	if (!list || list.length === 0) return null;
+	for (let i = list.length - 1; i >= 0; i--) {
+		const rec = list[i];
+		if (rec.deathTimeSec <= curTimeSec + 0.15) {
+			return rec;
+		}
+	}
+	return null;
+};
+
+function _classifyExplosiveDetonation(proj) {
+	const tpl = String(proj.templateName || "").toLowerCase();
+	const ptype = proj.type | 0;
+	if (tpl.includes("smoke") || tpl.includes("flare") || tpl.includes("flash") || tpl.includes("marker")) return null;
+	if (tpl.includes("c4") || tpl.includes("ied") || tpl.includes("satchel") || tpl.includes("bomb") || tpl.includes("jdam") || tpl.includes("gbu") || tpl.includes("fab")) {
+		return { dmg: 1400, radius: 14.0 };
+	}
+	if (tpl.includes("artillery") || tpl.includes("arty") || tpl.includes("mortar") || tpl.includes("155mm") || tpl.includes("120mm") || tpl.includes("125mm") || tpl.includes("tank") || tpl.includes("tow") || tpl.includes("konkurs") || tpl.includes("kornet") || tpl.includes("hellfire") || tpl.includes("maverick") || tpl.includes("hat")) {
+		return { dmg: 950, radius: 10.5 };
+	}
+	if (tpl.includes("rpg") || tpl.includes("lat") || tpl.includes("at4") || tpl.includes("law") || tpl.includes("smaw") || tpl.includes("matador") || tpl.includes("eryx") || tpl.includes("spg") || tpl.includes("carl") || tpl.includes("rocket") || tpl.includes("hydra") || tpl.includes("s5") || tpl.includes("s8") || tpl.includes("mine") || tpl.includes("claymore")) {
+		return { dmg: 650, radius: 8.5 };
+	}
+	if (tpl.includes("gren") || tpl.includes("frag") || tpl.includes("m67") || tpl.includes("rgd") || tpl.includes("f1") || tpl.includes("40mm") || tpl.includes("gl_") || tpl.includes("he_") || ptype === 2 || ptype === 3 || ptype === 4) {
+		return { dmg: 380, radius: 6.5 };
+	}
+	return null;
+}
+
+function _wreckRecordDetonation(proj, tSec) {
+	_ensureWreckTimelinesFresh();
+	if (!proj || proj.X == null || proj.Z == null || isNaN(proj.X) || isNaN(proj.Z)) return;
+	const info = _classifyExplosiveDetonation(proj);
+	if (!info) return;
+	ExplosiveDetonations.push({
+		t: tSec,
+		x: proj.X,
+		y: proj.Y || 0,
+		z: proj.Z,
+		dmg: info.dmg,
+		radius: info.radius
+	});
+}
+
+function _wreckRecordVehicleDestroyed(veh, tSec) {
+	_ensureWreckTimelinesFresh();
+	if (!veh || veh.isClimbingVehicle || veh.isUAVVehicle) return;
+	const name = String(veh.name || "").trim();
+	if (!name) return;
+	const nl = name.toLowerCase();
+	if (
+		nl.includes("deployable_") || nl.includes("rallypoint") ||
+		nl.includes("supply_crate") || nl.includes("ammo_cache") ||
+		nl.includes("ammo_drop") || nl.includes("ammobag") ||
+		nl.includes("grapplinghook") || nl.includes("parachute")
+	) return;
+	if (veh.X == null || veh.Z == null || isNaN(veh.X) || isNaN(veh.Z)) return;
+
+	let vx = Number.isFinite(veh._vx) ? veh._vx : 0;
+	let vy = Number.isFinite(veh._vy) ? veh._vy : 0;
+	let vz = Number.isFinite(veh._vz) ? veh._vz : 0;
+	const spd = Math.hypot(vx, vy, vz);
+	if (spd > 180) { const s = 180 / spd; vx *= s; vy *= s; vz *= s; }
+
+	VehicleWreckEvents.push({
+		id: veh.id,
+		name: name,
+		team: veh.team || 0,
+		destroyTime: tSec,
+		x: veh.X,
+		y: veh.Y || 0,
+		z: veh.Z,
+		rotDeg: veh.rotation || 0,
+		vx: vx,
+		vy: vy,
+		vz: vz,
+		isFlying: !!veh.isFlyingVehicle,
+		isJet: !!veh.isJetVehicle,
+		seed: (((veh.id + 1) * 2654435761) ^ (Math.round(tSec * 10) * 1597334677)) >>> 0
+	});
+}
+
+window.getActiveVehicleWrecks = function(curTimeSec, includeSecondaryExp = false) {
+	if (!VehicleWreckEvents || VehicleWreckEvents.length === 0) return [];
+	const db = (typeof VEHICLE_WRECKS_DB !== "undefined" && VEHICLE_WRECKS_DB) ? VEHICLE_WRECKS_DB : null;
+	const hasHm = (typeof heightmap !== "undefined" && heightmap && heightmap.initialized);
+	const out = [];
+
+	for (let i = 0; i < VehicleWreckEvents.length; i++) {
+		const ev = VehicleWreckEvents[i];
+		const elapsed = curTimeSec - ev.destroyTime;
+		if (elapsed < 0.0) continue;
+
+		let vehKey = ev.name.toLowerCase();
+		if (typeof entities3dRenderer !== "undefined" && entities3dRenderer && typeof entities3dRenderer.getVehicleMeshKey === "function") {
+			const mk = entities3dRenderer.getVehicleMeshKey({ name: ev.name });
+			if (mk && mk.startsWith("vehicle_")) vehKey = mk.slice(8).toLowerCase();
+		}
+		const spec = (db && (db[vehKey] || db[ev.name.toLowerCase()])) || {
+			hp: ev.isJet ? 100 : 1200,
+			stay: ev.isJet ? 8 : 1200,
+			fire: [0, 0.9, 0],
+			hasFire: 1,
+			hasSmoke: 1,
+			tex: "prwreck_1024x1024_w",
+			bin: 0
+		};
+
+		const maxStay = Math.max(2.5, spec.stay);
+		if (elapsed > maxStay + 2.5) continue;
+
+		let wx = ev.x, wy = ev.y, wz = ev.z;
+		let pitchRad = 0, rollRad = 0, yawDeg = ev.rotDeg;
+		let impactTime = 0.0;
+		let impactDmg = 0.0;
+		let inAir = false;
+
+		const startGroundY = hasHm ? heightmap.getHeightFromCoords(ev.x, ev.z) : 0.0;
+		const startAgl = ev.y - startGroundY;
+
+		if (ev.isFlying && startAgl > 2.0) {
+			const g = 13.5;
+			const disc = ev.vy * ev.vy + 2.0 * g * Math.max(0.1, startAgl);
+			const tFall = Math.max(0.25, (ev.vy + Math.sqrt(disc)) / g);
+			impactTime = tFall;
+			const tSim = Math.min(elapsed, tFall);
+			// Pure ballistic kinematics: preserve exact horizontal velocity while gravity accelerates vertical fall
+			wx = ev.x + ev.vx * tSim;
+			wz = ev.z + ev.vz * tSim;
+			const curGroundY = hasHm ? heightmap.getHeightFromCoords(wx, wz) : startGroundY;
+			if (elapsed < tFall) {
+				inAir = true;
+				wy = Math.max(curGroundY, ev.y + ev.vy * tSim - 0.5 * g * tSim * tSim);
+				const spinSign = (ev.seed & 1) ? 1.0 : -1.0;
+				pitchRad = Math.min(1.15, tSim * 0.55);
+				rollRad = spinSign * tSim * 1.45;
+				yawDeg = ev.rotDeg + spinSign * tSim * 42.0;
+			} else {
+				wy = curGroundY;
+				const impactVel = Math.hypot(ev.vx, ev.vy - g * tFall, ev.vz);
+				// Kinetic energy (v^2) crash damage: low 12m heli survives (~80 dmg), high 85m heli (>48m/s -> ~1370 dmg > 1200 HP) shatters!
+				const excessV = Math.max(0.0, impactVel - 10.0);
+				impactDmg = 0.95 * excessV * excessV;
+				const s1 = ((ev.seed & 0xFF) / 255.0) - 0.5;
+				pitchRad = s1 * 0.24;
+				rollRad = (((ev.seed >>> 8) & 0xFF) / 255.0 - 0.5) * 0.36;
+			}
+		} else {
+			wy = hasHm ? Math.max(startGroundY, ev.y - 0.5) : ev.y;
+			if (hasHm && Math.abs(ev.y - startGroundY) < 4.5) wy = startGroundY;
+		}
+
+		let curHP = spec.hp;
+		let destroyedAtTime = -1;
+		if (spec.hp <= 0 || spec.stay <= 2) {
+			curHP = 0;
+			destroyedAtTime = ev.destroyTime;
+		} else {
+			if (impactDmg > 0 && elapsed >= impactTime) {
+				curHP -= impactDmg;
+				if (curHP <= 0) destroyedAtTime = ev.destroyTime + impactTime;
+			}
+			if (curHP > 0 && ExplosiveDetonations.length > 0) {
+				for (let d = 0; d < ExplosiveDetonations.length; d++) {
+					const det = ExplosiveDetonations[d];
+					if (det.t <= ev.destroyTime + 0.35 || det.t > curTimeSec) continue;
+					const dx = det.x - wx, dz = det.z - wz;
+					const maxR = det.radius + 4.5;
+					const distSq = dx * dx + dz * dz;
+					if (distSq > maxR * maxR) continue;
+					const dist = Math.sqrt(distSq);
+					const atten = Math.max(0.15, 1.0 - dist / maxR);
+					curHP -= det.dmg * atten;
+					if (curHP <= 0) {
+						destroyedAtTime = det.t;
+						break;
+					}
+				}
+			}
+			if (curHP > 0 && elapsed >= spec.stay) {
+				curHP = 0;
+				destroyedAtTime = ev.destroyTime + spec.stay;
+			}
+		}
+
+		const isDestroyed = (curHP <= 0);
+		const secExpElapsed = (isDestroyed && destroyedAtTime >= 0) ? (curTimeSec - destroyedAtTime) : -1;
+		if (isDestroyed && (!includeSecondaryExp || secExpElapsed < 0 || secExpElapsed > 2.4)) {
+			continue;
+		}
+
+		out.push({
+			id: ev.id,
+			vehKey: vehKey,
+			name: ev.name,
+			team: ev.team,
+			x: wx,
+			y: wy,
+			z: wz,
+			rotDeg: yawDeg,
+			pitchRad: pitchRad,
+			rollRad: rollRad,
+			inAir: inAir,
+			elapsed: elapsed,
+			hp: Math.max(0, curHP),
+			maxHp: Math.max(1, spec.hp),
+			hpRatio: (spec.hp > 0) ? Math.max(0, curHP / spec.hp) : 0,
+			destroyed: isDestroyed,
+			secExpElapsed: secExpElapsed,
+			firePos: spec.fire || [0, 0.9, 0],
+			hasFire: !!spec.hasFire,
+			hasSmoke: !!spec.hasSmoke,
+			tex: spec.tex || "prwreck_1024x1024_w",
+			hasBin: !!spec.bin,
+			seed: ev.seed
+		});
+	}
+	return out;
+};
