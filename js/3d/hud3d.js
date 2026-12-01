@@ -127,14 +127,61 @@ class Hud3d extends Initializable {
         // ---------------------------------------------------------------------
         // 1. Render Floating Player HUD Elements (Health, Kits, Squad Leader Star)
         // ---------------------------------------------------------------------
+        const isTopDownMode = !!(typeof renderer3d !== "undefined" && renderer3d && renderer3d.isTopDown);
         if (typeof AllPlayers !== "undefined") {
             for (const pId in AllPlayers) {
                 if (fpvState && fpvState.active && Number(pId) === fpvState.fpvPlayerId) continue;
                 const p = AllPlayers[pId];
-                if (!p || p.isJoining || !p.isAlive) continue;
+                if (!p || p.isJoining) continue;
 
                 // RULE: If player is inside a vehicle, do NOT draw floating kit/health on soldier
                 if (p.vehicleid >= 0) continue;
+
+                if (!p.isAlive) {
+                    // Top-Down 3D: exact 2D Reality Tracker dead-player icon (hollow transparent circle with team inner ring, outer ring, and kit icon)
+                    if (!isTopDownMode) continue;
+                    const dxP = (typeof p.getX === "function") ? p.getX() : p.X;
+                    const dyP = (typeof p.getY === "function") ? p.getY() : (p.Y || 0);
+                    const dzP = (typeof p.getZ === "function") ? p.getZ() : p.Z;
+                    if (dxP == null || isNaN(dxP) || dzP == null || isNaN(dzP)) continue;
+                    const ghD = (typeof heightmap !== "undefined") ? heightmap.getHeightFromCoords(dxP, dzP) : 0;
+                    const dProj = this.worldToScreen(dxP, Math.max(ghD, dyP) + 0.5, dzP);
+                    if (!dProj) continue;
+                    const dScale = uiScale * Math.max(0.80, Math.min(1.15, 160.0 / Math.max(40.0, dProj.dist)));
+                    const badgeR = Math.round((showKitIcons ? 9.5 : 7.0) * dScale);
+                    const bx = Math.round(dProj.x);
+                    const by = Math.round(dProj.y);
+                    const isSelD = (typeof SelectedPlayer !== "undefined" && SelectedPlayer == p.id);
+                    const isSqD = (typeof SelectedSquadTeam !== "undefined" && typeof SelectedSquadNumber !== "undefined" &&
+                                   p.team == SelectedSquadTeam && p.squad == SelectedSquadNumber);
+                    const innerCol = isSelD ? "#BEA425" : (isSqD ? "#44FF00" : ((p.team === 2) ? "#0040FF" : "#FF0000"));
+                    const outerCol = p.isSquadLeader ? "#ffffff" : "#000000";
+
+                    ctx.save();
+                    // Inner team-colored ring (transparent hollow center, exact 2D drawPlayer_DrawHollowWithInnerStroke)
+                    ctx.beginPath();
+                    ctx.arc(bx, by, Math.max(2, badgeR - Math.max(1.2, 1.4 * dScale)), 0, Math.PI * 2);
+                    ctx.lineWidth = Math.max(1.8, 2.2 * dScale);
+                    ctx.strokeStyle = innerCol;
+                    ctx.stroke();
+
+                    // Outer crisp border ring (black for grunts, white for Squad Leaders)
+                    ctx.beginPath();
+                    ctx.arc(bx, by, badgeR, 0, Math.PI * 2);
+                    ctx.lineWidth = Math.max(1.2, 1.5 * dScale);
+                    ctx.strokeStyle = outerCol;
+                    ctx.stroke();
+
+                    // Kit icon inside hollow ring (matches 2D dead-player look)
+                    if (showKitIcons && p.ns_kitImage && p.ns_kitImage.complete && p.ns_kitImage.naturalWidth > 0) {
+                        const iconInnerSize = Math.round(13 * dScale);
+                        ctx.drawImage(p.ns_kitImage, bx - iconInnerSize * 0.5, by - iconInnerSize * 0.5, iconInnerSize, iconInnerSize);
+                    }
+                    ctx.restore();
+
+                    this.hitboxes.push({ entity: p, x: bx, y: by, r: Math.max(11, badgeR + 3), dist: dProj.dist });
+                    continue;
+                }
 
                 let px = (typeof p.getX === "function") ? p.getX() : p.X;
                 let py = (typeof p.getY === "function") ? p.getY() : (p.Y || 0);
@@ -167,9 +214,13 @@ class Hud3d extends Initializable {
                     }
                 }
 
+                const isTopDown = !!(typeof renderer3d !== "undefined" && renderer3d && renderer3d.isTopDown);
                 const stancePelvisOffset = (stance === "prone") ? 0.15 : ((stance === "crouch") ? 0.50 : 0.85);
                 const floorY = Math.max(supportY, py - stancePelvisOffset);
-                const headElevation = (stance === "prone") ? 0.80 : ((stance === "crouch") ? 1.30 : 1.80);
+                // Raise Free-3D anchor cleanly above soldier heads and shoulder-mounted AT/AA launchers
+                const headElevation = isTopDown
+                    ? ((stance === "prone") ? 0.80 : ((stance === "crouch") ? 1.30 : 1.80))
+                    : ((stance === "prone") ? 1.25 : ((stance === "crouch") ? 1.80 : 2.35));
 
                 // Smooth world-space "Follow" motion (eliminates sudden crouch/step popping without camera-pan lag)
                 const reappeared = (curTick != null && p._hudTick != null && Math.abs(curTick - p._hudTick) > 3);
@@ -181,46 +232,63 @@ class Hud3d extends Initializable {
                 const headProj = this.worldToScreen(smoothPos.x, smoothPos.y, smoothPos.z);
                 if (!headProj) continue;
 
-                // Perspective distance scaling: close = ~1.1x, far (200m+) = ~0.55x
-                const distanceScale = Math.max(0.55, Math.min(1.15, 60.0 / Math.max(15.0, headProj.dist)));
+                // Perspective distance scaling: keep icons crisp & readable from high altitude in Top-Down 3D!
+                const distanceScale = isTopDown
+                    ? Math.max(0.80, Math.min(1.15, 160.0 / Math.max(40.0, headProj.dist)))
+                    : Math.max(0.55, Math.min(1.15, 60.0 / Math.max(15.0, headProj.dist)));
                 const finalScale = uiScale * distanceScale;
+
+                // Compute screen-space facing angle for Top-Down 3D directional view notch (exact 2D Reality Tracker clarity!)
+                let topDownAimAng = null;
+                if (isTopDown) {
+                    const pRotDeg = (typeof p.getRotation === "function") ? p.getRotation() : (p.rotation || 0);
+                    const rotRad = (pRotDeg || 0) * Math.PI / 180.0;
+                    const fwdProj = this.worldToScreen(smoothPos.x + Math.sin(rotRad) * 2.5, smoothPos.y, smoothPos.z + Math.cos(rotRad) * 2.5);
+                    if (fwdProj) {
+                        const fdx = fwdProj.x - headProj.x;
+                        const fdy = fwdProj.y - headProj.y;
+                        if (fdx * fdx + fdy * fdy > 0.25) {
+                            topDownAimAng = Math.atan2(fdy, fdx);
+                        }
+                    }
+                }
+
+                const isSelectedP = (typeof SelectedPlayer !== "undefined" && SelectedPlayer == p.id);
+                const isSquadP = (typeof SelectedSquadTeam !== "undefined" && typeof SelectedSquadNumber !== "undefined" &&
+                                  p.team == SelectedSquadTeam && p.squad == SelectedSquadNumber);
 
                 let currentOffsetY = headProj.y;
 
-                // A. Player Health Bar
-                if (showPlayerHealth && p.health != null && p.health > 0) {
-                    const barW = Math.round(26 * finalScale);
-                    const barH = Math.max(3, Math.round(3.5 * finalScale));
-                    const barX = Math.round(headProj.x - barW * 0.5);
-                    const barY = Math.round(currentOffsetY - barH - (2 * finalScale));
-
-                    const healthPct = Math.max(0, Math.min(1.0, p.health / 100.0));
-                    let barColor = "#2ed232"; // Green
-                    if (healthPct <= 0.35) barColor = "#ff3333"; // Red
-                    else if (healthPct <= 0.65) barColor = "#ffcc00"; // Yellow
-
-                    // Shadow / Background
-                    ctx.fillStyle = "rgba(0, 0, 0, 0.75)";
-                    ctx.fillRect(barX - 1, barY - 1, barW + 2, barH + 2);
-
-                    // Health Fill
-                    ctx.fillStyle = barColor;
-                    ctx.fillRect(barX, barY, Math.round(barW * healthPct), barH);
-
-                    currentOffsetY = barY;
-                }
-
-                // B. Floating Kit Icon (Team-colored badge with auto-hide inside vehicles)
-                if (showKitIcons && p.ns_kitImage) {
-                    const badgeRadius = Math.round(9.5 * finalScale);
+                // A. Floating Kit Icon (drawn FIRST so health bar always sits cleanly ABOVE the icon in both 3D Free & Top-Down 3D)
+                if ((showKitIcons && p.ns_kitImage) || isTopDown) {
+                    const badgeRadius = Math.round((showKitIcons ? 9.5 : 7.0) * finalScale);
                     const badgeX = Math.round(headProj.x);
-                    const badgeY = Math.round(currentOffsetY - badgeRadius - (2 * finalScale));
+                    const badgeY = isTopDown
+                        ? Math.round(headProj.y)
+                        : Math.round(currentOffsetY - badgeRadius - (2 * finalScale));
 
-                    const teamColor = (p.team === 1) ? "#ff3300" : "#2299ff";
-                    const teamDarkBorder = (p.team === 1) ? "#991100" : "#0055bb";
+                    const teamColor = isSelectedP ? "#ffffff" : (isSquadP ? "#33dd55" : ((p.team === 1) ? "#ff3300" : "#2299ff"));
+                    const teamDarkBorder = isSelectedP ? "#111111" : (isSquadP ? "#0a6622" : ((p.team === 1) ? "#991100" : "#0055bb"));
+                    const squadNotchColor = (typeof getStyle === "function" && getStyle(p.team, p.squad)) ? getStyle(p.team, p.squad) : teamColor;
+
+                    ctx.save();
+                    // Top-Down 3D Directional View Notch: exact 2D Reality Tracker curved crescent with per-squad color
+                    if (isTopDown && topDownAimAng !== null) {
+                        const arcR = badgeRadius + Math.max(1.8, 2.2 * finalScale);
+                        const tipR = badgeRadius + Math.max(6.2, 7.2 * finalScale);
+                        ctx.save();
+                        ctx.translate(badgeX, badgeY);
+                        ctx.rotate(topDownAimAng + Math.PI * 0.5);
+                        ctx.beginPath();
+                        ctx.arc(0, 0, arcR, (15 / 12) * Math.PI, (21 / 12) * Math.PI);
+                        ctx.lineTo(0, -tipR);
+                        ctx.closePath();
+                        ctx.fillStyle = squadNotchColor;
+                        ctx.fill();
+                        ctx.restore();
+                    }
 
                     // Team-colored Circular Backdrop
-                    ctx.save();
                     ctx.beginPath();
                     ctx.arc(badgeX, badgeY, badgeRadius, 0, Math.PI * 2);
                     ctx.fillStyle = teamColor;
@@ -234,10 +302,23 @@ class Hud3d extends Initializable {
                     ctx.strokeStyle = teamDarkBorder;
                     ctx.stroke();
 
-                    // Kit Icon inside badge
-                    if (p.ns_kitImage.complete && p.ns_kitImage.naturalWidth > 0) {
+                    // Kit Icon inside badge (render crisp black silhouette when selected on white circle so it never washes out)
+                    if (showKitIcons && p.ns_kitImage && p.ns_kitImage.complete && p.ns_kitImage.naturalWidth > 0) {
                         const iconInnerSize = Math.round(13 * finalScale);
-                        ctx.drawImage(p.ns_kitImage, badgeX - iconInnerSize * 0.5, badgeY - iconInnerSize * 0.5, iconInnerSize, iconInnerSize);
+                        if (isSelectedP) {
+                            ctx.save();
+                            ctx.filter = "brightness(0)";
+                            ctx.drawImage(p.ns_kitImage, badgeX - iconInnerSize * 0.5, badgeY - iconInnerSize * 0.5, iconInnerSize, iconInnerSize);
+                            ctx.restore();
+                        } else {
+                            ctx.drawImage(p.ns_kitImage, badgeX - iconInnerSize * 0.5, badgeY - iconInnerSize * 0.5, iconInnerSize, iconInnerSize);
+                        }
+                    } else if (isTopDown && p.isSquadLeader && p.squad > 0) {
+                        ctx.fillStyle = "#000000";
+                        ctx.font = `bold ${Math.round(10 * finalScale)}px Arial, sans-serif`;
+                        ctx.textAlign = "center";
+                        ctx.textBaseline = "middle";
+                        ctx.fillText(String(p.squad), badgeX, badgeY + 0.5);
                     }
 
                     // Squad Leader Star Badge
@@ -271,6 +352,30 @@ class Hud3d extends Initializable {
                         r: Math.max(11, 10 * finalScale),
                         dist: headProj.dist
                     });
+                }
+
+                // B. Player Health Bar (consistently ABOVE the icon in both 3D Normal and Top-Down 3D)
+                if (showPlayerHealth && p.health != null && p.health > 0) {
+                    const barW = Math.round(26 * finalScale);
+                    const barH = Math.max(3, Math.round(3.5 * finalScale));
+                    const barX = Math.round(headProj.x - barW * 0.5);
+                    const barGap = isTopDown ? Math.max(4, Math.round(4.5 * finalScale)) : Math.max(3, Math.round(3.5 * finalScale));
+                    const barY = Math.round(currentOffsetY - barH - barGap);
+
+                    const healthPct = Math.max(0, Math.min(1.0, p.health / 100.0));
+                    let barColor = "#2ed232"; // Green
+                    if (healthPct <= 0.35) barColor = "#ff3333"; // Red
+                    else if (healthPct <= 0.65) barColor = "#ffcc00"; // Yellow
+
+                    // Shadow / Background
+                    ctx.fillStyle = "rgba(0, 0, 0, 0.75)";
+                    ctx.fillRect(barX - 1, barY - 1, barW + 2, barH + 2);
+
+                    // Health Fill
+                    ctx.fillStyle = barColor;
+                    ctx.fillRect(barX, barY, Math.round(barW * healthPct), barH);
+
+                    currentOffsetY = barY;
                 }
 
                 // C. SPOTTED Marker (compact dark tactical pill)
@@ -432,39 +537,19 @@ class Hud3d extends Initializable {
 
                 if (curTick != null) v._hudTick = curTick;
 
-                // Project directly from synced 3D chassis center (anchored firmly above jets, helis, and ground vehicles at any speed)
-                const vehProj = this.worldToScreen(vx, vy + 2.4, vz);
+                // Project directly from synced 3D chassis center (elevated higher in Free 3D so HUD floats cleanly above hulls/turrets/rotors)
+                const vehElev = isTopDownMode ? 2.4 : 4.2;
+                const vehProj = this.worldToScreen(vx, vy + vehElev, vz);
                 if (!vehProj) continue;
 
-                const distanceScale = Math.max(0.5, Math.min(1.15, 90.0 / Math.max(20.0, vehProj.dist)));
+                const distanceScale = isTopDownMode
+                    ? Math.max(0.92, Math.min(1.30, 240.0 / Math.max(50.0, vehProj.dist)))
+                    : Math.max(0.5, Math.min(1.15, 90.0 / Math.max(20.0, vehProj.dist)));
                 const finalScale = uiScale * distanceScale;
 
                 let currentOffsetY = vehProj.y;
 
-                // A. Vehicle Health Bar
-                if (showVehicleHealth && v.maxHealth > 0 && v.health != null && v.health > 0) {
-                    const barW = Math.round(42 * finalScale);
-                    const barH = Math.max(3, Math.round(4.5 * finalScale));
-                    const barX = Math.round(vehProj.x - barW * 0.5);
-                    const barY = Math.round(currentOffsetY - barH - (2 * finalScale));
-
-                    const healthPct = Math.max(0, Math.min(1.0, v.health / v.maxHealth));
-                    let barColor = "#2ed232"; // Green
-                    if (healthPct <= 0.30) barColor = "#ff2222"; // Red
-                    else if (healthPct <= 0.60) barColor = "#ffaa00"; // Orange
-
-                    // Shadow / Background
-                    ctx.fillStyle = "rgba(0, 0, 0, 0.80)";
-                    ctx.fillRect(barX - 1, barY - 1, barW + 2, barH + 2);
-
-                    // Health Fill
-                    ctx.fillStyle = barColor;
-                    ctx.fillRect(barX, barY, Math.round(barW * healthPct), barH);
-
-                    currentOffsetY = barY;
-                }
-
-                // B. Vehicle Icon (Floating colored vehicle sprite in 3D HUD without circle backdrop)
+                // A. Vehicle Icon (drawn FIRST so health bar always sits cleanly ABOVE the vehicle icon in both 3D Free & Top-Down 3D)
                 let vehHitboxAdded = false;
                 if (showKitIcons && v.ns_mapImage) {
                     let color = 0;
@@ -478,9 +563,12 @@ class Hud3d extends Initializable {
 
                     const iconImg = v.ns_mapImage[color];
                     if (iconImg && (iconImg.complete === undefined || iconImg.complete) && (iconImg.naturalWidth === undefined || iconImg.naturalWidth > 0 || iconImg.width > 0)) {
-                        const iconSize = Math.round(26 * finalScale);
-                        const iconX = Math.round(vehProj.x - iconSize * 0.5);
-                        const iconY = Math.round(currentOffsetY - iconSize - (2 * finalScale));
+                        const isTopDownVeh = isTopDownMode;
+                        const iconSize = Math.round((isTopDownVeh ? 34 : 26) * finalScale);
+                        const iconCX = Math.round(vehProj.x);
+                        const iconCY = isTopDownVeh ? Math.round(vehProj.y) : Math.round(currentOffsetY - iconSize * 0.5 - (2 * finalScale));
+                        const iconX = Math.round(iconCX - iconSize * 0.5);
+                        const iconY = Math.round(iconCY - iconSize * 0.5);
 
                         ctx.save();
                         ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
@@ -488,14 +576,73 @@ class Hud3d extends Initializable {
                         ctx.shadowOffsetX = 0;
                         ctx.shadowOffsetY = 1;
 
-                        ctx.drawImage(iconImg, iconX, iconY, iconSize, iconSize);
+                        if (isTopDownVeh) {
+                            // Draw 2D-style Driver & Gunner vision cones underneath vehicle icon in Top-Down 3D!
+                            if (v.Passengers && v.Passengers.size > 0 && typeof AllPlayers !== "undefined") {
+                                const isSelVeh = (typeof SelectedVehicle !== "undefined" && (vId == SelectedVehicle || v.id == SelectedVehicle));
+                                const coneCol = (v.team === 1) ? "#ff3300" : "#2299ff";
+                                const drawTopDownVehCone = (rotDeg, rangeM, halfArcRad) => {
+                                    const rRad = (rotDeg || 0) * Math.PI / 180.0;
+                                    const pL = this.worldToScreen(vx + Math.sin(rRad - halfArcRad) * rangeM, vy, vz + Math.cos(rRad - halfArcRad) * rangeM);
+                                    const pC = this.worldToScreen(vx + Math.sin(rRad) * rangeM, vy, vz + Math.cos(rRad) * rangeM);
+                                    const pR = this.worldToScreen(vx + Math.sin(rRad + halfArcRad) * rangeM, vy, vz + Math.cos(rRad + halfArcRad) * rangeM);
+                                    if (!pL || !pR) return;
+                                    ctx.save();
+                                    ctx.shadowBlur = 0;
+                                    ctx.beginPath();
+                                    ctx.moveTo(iconCX, iconCY);
+                                    ctx.lineTo(pL.x, pL.y);
+                                    if (pC) ctx.quadraticCurveTo(pC.x, pC.y, pR.x, pR.y);
+                                    else ctx.lineTo(pR.x, pR.y);
+                                    ctx.closePath();
+                                    ctx.globalAlpha = 0.22;
+                                    ctx.fillStyle = coneCol;
+                                    ctx.fill();
+                                    ctx.globalAlpha = 0.55;
+                                    ctx.strokeStyle = coneCol;
+                                    ctx.lineWidth = 1.2;
+                                    ctx.stroke();
+                                    ctx.restore();
+                                };
+                                const gRotOk = (typeof gunnerRotationSupported === "undefined" || gunnerRotationSupported);
+                                for (const rawPid of v.Passengers) {
+                                    const pidNum = Number((typeof rawPid === "object" && rawPid !== null) ? rawPid.id : rawPid);
+                                    const crew = AllPlayers[pidNum];
+                                    if (!crew || !crew.isAlive) continue;
+                                    const cRot = (typeof crew.getRotation === "function") ? crew.getRotation() : (crew.rotation || 0);
+                                    if (crew.vehicleSlot === 0) {
+                                        drawTopDownVehCone(cRot, 22.0, 0.15 * Math.PI);
+                                    } else if (crew.vehicleSlot === 1 && gRotOk) {
+                                        drawTopDownVehCone(cRot, isSelVeh ? 260.0 : 65.0, (isSelVeh ? 0.012 : 0.025) * Math.PI);
+                                    }
+                                }
+                            }
+
+                            // Rotate vehicle icon in Top-Down 3D to match live world heading (exact 2D map clarity!)
+                            const vRotDeg = (typeof v.getRotation === "function") ? v.getRotation() : (v.rotation || 0);
+                            const vRad = (vRotDeg || 0) * Math.PI / 180.0;
+                            const fwdP = this.worldToScreen(vx + Math.sin(vRad) * 4.0, vy, vz + Math.cos(vRad) * 4.0);
+                            let scrAng = 0.0;
+                            if (fwdP) {
+                                const fdx = fwdP.x - vehProj.x;
+                                const fdy = fwdP.y - vehProj.y;
+                                if (fdx * fdx + fdy * fdy > 0.25) {
+                                    scrAng = Math.atan2(fdy, fdx) + Math.PI * 0.5;
+                                }
+                            }
+                            ctx.translate(iconCX, iconCY);
+                            ctx.rotate(scrAng);
+                            ctx.drawImage(iconImg, -iconSize * 0.5, -iconSize * 0.5, iconSize, iconSize);
+                        } else {
+                            ctx.drawImage(iconImg, iconX, iconY, iconSize, iconSize);
+                        }
                         ctx.restore();
 
                         // Clickable screen hitbox on vehicle icon
                         this.hitboxes.push({
                             entity: v,
-                            x: iconX + iconSize * 0.5,
-                            y: iconY + iconSize * 0.5,
+                            x: iconCX,
+                            y: iconCY,
                             r: Math.max(14, iconSize * 0.5 + 4),
                             dist: vehProj.dist
                         });
@@ -512,6 +659,30 @@ class Hud3d extends Initializable {
                         r: Math.max(14, 14 * finalScale),
                         dist: vehProj.dist
                     });
+                }
+
+                // B. Vehicle Health Bar (consistently ABOVE the vehicle icon in both 3D Normal and Top-Down 3D)
+                if (showVehicleHealth && v.maxHealth > 0 && v.health != null && v.health > 0) {
+                    const barW = Math.round(42 * finalScale);
+                    const barH = Math.max(3, Math.round(4.5 * finalScale));
+                    const barX = Math.round(vehProj.x - barW * 0.5);
+                    const barGap = Math.max(3, Math.round(3.5 * finalScale));
+                    const barY = Math.round(currentOffsetY - barH - barGap);
+
+                    const healthPct = Math.max(0, Math.min(1.0, v.health / v.maxHealth));
+                    let barColor = "#2ed232"; // Green
+                    if (healthPct <= 0.30) barColor = "#ff2222"; // Red
+                    else if (healthPct <= 0.60) barColor = "#ffaa00"; // Orange
+
+                    // Shadow / Background
+                    ctx.fillStyle = "rgba(0, 0, 0, 0.80)";
+                    ctx.fillRect(barX - 1, barY - 1, barW + 2, barH + 2);
+
+                    // Health Fill
+                    ctx.fillStyle = barColor;
+                    ctx.fillRect(barX, barY, Math.round(barW * healthPct), barH);
+
+                    currentOffsetY = barY;
                 }
 
                 // C. Air Vehicle Altitude Badge (+145m)
@@ -590,7 +761,9 @@ class Hud3d extends Initializable {
                 const ordProj = this.worldToScreen(order.X, groundH + 1.2, order.Z);
                 if (!ordProj) continue;
 
-                const distScale = Math.max(0.55, Math.min(1.2, 70.0 / Math.max(15.0, ordProj.dist)));
+                const distScale = isTopDownMode
+                    ? Math.max(0.85, Math.min(1.25, 190.0 / Math.max(40.0, ordProj.dist)))
+                    : Math.max(0.55, Math.min(1.2, 70.0 / Math.max(15.0, ordProj.dist)));
                 const scale = uiScale * distScale;
 
                 const iconX = e[0];
@@ -612,7 +785,7 @@ class Hud3d extends Initializable {
         }
 
         // ---------------------------------------------------------------------
-        // 5. Render FOBs / Hideouts HUD Markers
+        // 5. Render FOBs / Hideouts HUD Markers (Exact 2D Reality Tracker triangle + black center dot + clickable selection)
         // ---------------------------------------------------------------------
         if (showKitIcons && typeof AllFobs !== "undefined") {
             for (const fobId in AllFobs) {
@@ -624,30 +797,57 @@ class Hud3d extends Initializable {
                 const fobProj = this.worldToScreen(fob.X, baseElevY + 2.5, fob.Z);
                 if (!fobProj) continue;
 
-                const distScale = Math.max(0.6, Math.min(1.2, 70.0 / Math.max(20.0, fobProj.dist)));
+                const isSelectedFob = (typeof SelectedFob !== "undefined" && SelectedFob == fob.id);
+                const distScale = isTopDownMode
+                    ? Math.max(0.90, Math.min(1.30, 210.0 / Math.max(40.0, fobProj.dist)))
+                    : Math.max(0.65, Math.min(1.25, 75.0 / Math.max(20.0, fobProj.dist)));
                 const scale = uiScale * distScale;
-                const triSize = Math.round(10 * scale);
+                const r = Math.round((isTopDownMode ? 9.5 : 8.5) * scale);
+                // Exact same Blue (#0040FF) & Red (#FF0000) used on vehicle/asset sprites in loading.js
+                const colHex = isSelectedFob ? "#ffffff" : ((fob.team === 2) ? "#0040ff" : "#ff0000");
+
+                const cx = fobProj.x;
+                const cy = fobProj.y;
 
                 ctx.save();
-                ctx.fillStyle = (fob.team === 2) ? "#2299ff" : "#ff3300";
-                ctx.strokeStyle = "#000000";
-                ctx.lineWidth = Math.max(1.5, 2.0 * scale);
                 ctx.lineJoin = "miter";
-
-                // PR in-game FOB icon: team-colored triangle with black outline and center black dot
+                // Exact 2D drawFob triangle
                 ctx.beginPath();
-                ctx.moveTo(fobProj.x, fobProj.y - triSize);
-                ctx.lineTo(fobProj.x + triSize, fobProj.y + triSize);
-                ctx.lineTo(fobProj.x - triSize, fobProj.y + triSize);
+                ctx.moveTo(cx, cy - r);
+                ctx.lineTo(cx + r, cy + r);
+                ctx.lineTo(cx - r, cy + r);
                 ctx.closePath();
+                ctx.fillStyle = colHex;
                 ctx.fill();
+                ctx.strokeStyle = "#000000";
+                ctx.lineWidth = Math.max(1.2, 1.5 * scale);
                 ctx.stroke();
 
+                // Exact 2D drawFob black center dot
                 ctx.fillStyle = "#000000";
                 ctx.beginPath();
-                ctx.arc(fobProj.x, fobProj.y + triSize * 0.28, Math.max(2.2, triSize * 0.34), 0, Math.PI * 2);
+                ctx.arc(cx, cy + r * (2 / 7), Math.max(2.0, r * (2.5 / 7)), 0, Math.PI * 2);
                 ctx.fill();
+
+                if (isSelectedFob) {
+                    ctx.strokeStyle = "#ffffff";
+                    ctx.lineWidth = 1.8;
+                    ctx.beginPath();
+                    ctx.arc(cx, cy, r * 1.45, 0, Math.PI * 2);
+                    ctx.stroke();
+                }
                 ctx.restore();
+
+                // Register clickable hitbox so clicking a FOB icon selects it in 3D!
+                if (this.hitboxes) {
+                    this.hitboxes.push({
+                        x: cx,
+                        y: cy,
+                        r: Math.max(14, r * 1.5),
+                        dist: fobProj.dist,
+                        entity: fob
+                    });
+                }
             }
         }
 

@@ -55,6 +55,7 @@ function trigger3DLaunchSmoke(x, y, z, projType, templateName) {
 
 function isSmokeProjectile(projType, templateName) {
     const tName = (templateName || "").toLowerCase();
+    if (tName.includes("flare") || tName.includes("decoy") || tName.includes("chaff") || tName.includes("illum")) return false;
     const type = Number(projType || 0);
     return (type === 39 || type === 41 || tName.includes("smoke") || tName.includes("smk") || tName.includes("ugd"));
 }
@@ -1780,232 +1781,55 @@ class Lines3dRenderer extends Initializable {
         }
 
         // ---------------------------------------------------------------------
-        // 5c. Dynamic 3D Explosions (Fireballs, Shockwaves, Flying Sparks & Smoke)
+        // 5c - 5f. Explosions, Launch Backblast, Muzzle Flashes, Rocket/Flare
+        //          Trails & Smoke Screens are rendered by the unified two-pass
+        //          PR Sprite Array engine in Smoke3dRenderer (js/3d/smoke3d.js),
+        //          fully synced to the demo timeline!
+        //          Here we keep only a subtle supersonic shell arc trace on
+        //          fast tank/mortar/autocannon shells (never hand grenades).
         // ---------------------------------------------------------------------
-        if (typeof ns_activeExplosions3D !== "undefined" && ns_activeExplosions3D.length > 0) {
-            const now = performance.now();
-            for (let i = ns_activeExplosions3D.length - 1; i >= 0; i--) {
-                const exp = ns_activeExplosions3D[i];
-                if (!exp) continue;
-
-                const elapsed = (now - exp.spawnTime) / 1000.0;
-                if (elapsed >= exp.duration) {
-                    ns_activeExplosions3D.splice(i, 1);
-                    continue;
-                }
-
-                const progress = elapsed / exp.duration; // 0.0 to 1.0
-                const easeOut = 1.0 - Math.pow(1.0 - progress, 3.0);
-                const currentRadius = exp.maxRadius * easeOut;
-
-                // 1. Core Fireball Dome / Sphere
-                let r = 1.0, g = 0.9, b = 0.4, a = 0.95;
-                if (progress < 0.25) {
-                    // Bright white-yellow incandescent flash
-                    r = 1.0; g = 0.98; b = 0.85; a = 0.95;
-                } else if (progress < 0.65) {
-                    // Blazing orange flame
-                    const t = (progress - 0.25) / 0.40;
-                    r = 1.0; g = 0.85 * (1.0 - t) + 0.25 * t; b = 0.3 * (1.0 - t); a = 0.90 * (1.0 - t) + 0.35 * t;
-                } else {
-                    // Smoky dark burst
-                    const t = (progress - 0.65) / 0.35;
-                    r = 0.35 * (1.0 - t); g = 0.25 * (1.0 - t); b = 0.2 * (1.0 - t); a = 0.35 * (1.0 - t);
-                }
-
-                if (a > 0.02 && currentRadius > 0.3) {
-                    this.add3DFireball(exp.x, exp.y, exp.z, currentRadius * 0.75, r, g, b, a, 5, 8);
-                }
-
-                // 2. Shockwave Blast Ring on Terrain
-                const ringRadius = exp.maxRadius * (1.0 - Math.pow(1.0 - progress, 2.0));
-                const ringAlpha = Math.pow(1.0 - progress, 1.8) * 0.85;
-                if (ringRadius > 0.8 && ringAlpha > 0.02) {
-                    const bandW = Math.max(0.8, ringRadius * 0.06);
-                    this.add3DTerrainRing(exp.x, exp.z, Math.max(0, ringRadius - bandW), ringRadius, 1.0, 0.65, 0.15, ringAlpha, 36);
-                }
-
-                // 3. Flying 3D Sparks & Debris Embers
-                if (exp.particles) {
-                    const grav = 9.8;
-                    for (let p of exp.particles) {
-                        const px = exp.x + p.vx * elapsed;
-                        const py = exp.y + p.vy * elapsed - 0.5 * grav * elapsed * elapsed;
-                        const pz = exp.z + p.vz * elapsed;
-                        
-                        let terrainH = 0;
-                        if (typeof heightmap !== "undefined") terrainH = heightmap.getHeightFromCoords(px, pz);
-                        if (py < terrainH) continue; // Hit the ground
-
-                        const pAlpha = Math.pow(1.0 - progress, 1.4);
-                        const pr = (progress < 0.5) ? 1.0 : (1.0 - (progress - 0.5) * 1.5);
-                        const pg = (progress < 0.5) ? 0.85 : (0.4 * (1.0 - progress));
-                        const pb = (progress < 0.3) ? 0.3 : 0.0;
-                        this.add3DDebrisParticle(px, py, pz, p.size * (1.0 - progress * 0.6), pr, pg, pb, pAlpha);
-                    }
-                }
-            }
+        if (typeof ns_activeExplosions3D !== "undefined" && ns_activeExplosions3D.length > 50) {
+            ns_activeExplosions3D.length = 50;
         }
-
-        // ---------------------------------------------------------------------
-        // 5d. Launch Backblast & Muzzle Smoke Puffs (3D Rising White/Grey Clouds)
-        // ---------------------------------------------------------------------
-        if (typeof ns_activeLaunchSmoke3D !== "undefined" && ns_activeLaunchSmoke3D.length > 0) {
-            const now = performance.now();
-            for (let i = ns_activeLaunchSmoke3D.length - 1; i >= 0; i--) {
-                const smk = ns_activeLaunchSmoke3D[i];
-                if (!smk) continue;
-
-                const elapsed = (now - smk.spawnTime) / 1000.0;
-                if (elapsed >= smk.duration) {
-                    ns_activeLaunchSmoke3D.splice(i, 1);
-                    continue;
-                }
-
-                const progress = elapsed / smk.duration;
-                const easeOut = 1.0 - Math.pow(1.0 - progress, 2.5);
-                const currentRadius = smk.maxRadius * easeOut;
-                const riseY = smk.y + elapsed * 1.8; // Thermal rising plume
-
-                // Brief initial flash -> billowy white/grey smoke
-                let r = 0.92, g = 0.92, b = 0.94, a = Math.pow(1.0 - progress, 1.3) * 0.70;
-                if (progress < 0.12) {
-                    // Muzzle flash
-                    r = 1.0; g = 0.95; b = 0.7; a = 0.90;
-                }
-
-                if (a > 0.02 && currentRadius > 0.3) {
-                    this.add3DFireball(smk.x, riseY, smk.z, currentRadius, r, g, b, a, 4, 7);
-                }
-            }
+        if (typeof ns_activeLaunchSmoke3D !== "undefined" && ns_activeLaunchSmoke3D.length > 40) {
+            ns_activeLaunchSmoke3D.length = 40;
         }
-
-        // ---------------------------------------------------------------------
-        // 5e. 3D Projectile White Smoke Tracer Trails & Rocket Flares
-        //     Synced to pre-simulated 3D projectile tracks so trail ALWAYS stays behind model!
-        // ---------------------------------------------------------------------
-        if (typeof AllProj !== "undefined") {
-            const now = performance.now();
-            const hasProjTrack = (typeof window.sampleProjTrack === "function");
+        if (typeof AllProj !== "undefined" && typeof window.sampleProjTrack === "function") {
             const projTimeSec = (typeof entities3dRenderer !== "undefined" && entities3dRenderer && typeof entities3dRenderer._getContinuousPlaybackTimeSec === "function")
                 ? entities3dRenderer._getContinuousPlaybackTimeSec()
-                : ((typeof tickToTime !== "undefined" && typeof Tick_Current !== "undefined" && tickToTime.length > 0)
-                    ? tickToTime[Math.max(0, Math.min(Tick_Current - 1, tickToTime.length - 1))]
-                    : 0);
-
+                : 0;
             for (const projId in AllProj) {
                 const proj = AllProj[projId];
                 if (!proj) continue;
-
-                // Only render trails for ballistic & rocket projectiles (skip static mines/c4)
                 const type = Number(proj.type || 0);
-                if (type < 30 && type !== 0) continue;
-
-                const ptNow = hasProjTrack ? window.sampleProjTrack(proj.id, projTimeSec) : null;
-                let px = ptNow ? ptNow.x : ((typeof proj.getX === "function") ? proj.getX() : proj.X);
-                let py = ptNow ? ptNow.y : ((typeof proj.getY === "function") ? proj.getY() : (proj.Y || 0));
-                let pz = ptNow ? ptNow.z : ((typeof proj.getZ === "function") ? proj.getZ() : proj.Z);
-
-                if (px == null || isNaN(px) || pz == null || isNaN(pz)) continue;
-                if (typeof heightmap !== "undefined") {
-                    const gh = heightmap.getHeightFromCoords(px, pz);
-                    py = Math.max(py, gh + 0.15);
-                }
-
-                let trailPts = null;
-                const trailDurSec = 1.15;
-
-                if (ptNow && ptNow.tStart != null) {
-                    // Build exact curved 3D trail strictly behind the projectile along its pre-simulated arc
-                    const tEnd = Math.min(projTimeSec, ptNow.tEnd != null ? ptNow.tEnd : projTimeSec);
-                    const tBegin = Math.max(ptNow.tStart, tEnd - trailDurSec);
-                    const span = tEnd - tBegin;
-                    if (span > 0.015) {
-                        const steps = Math.max(4, Math.min(16, Math.ceil(span * 14)));
-                        trailPts = [];
-                        for (let s = 0; s <= steps; s++) {
-                            const frac = s / steps;
-                            const ts = tBegin + frac * span;
-                            const sp = (s === steps) ? ptNow : window.sampleProjTrack(proj.id, ts);
-                            if (!sp) continue;
-                            let sy = sp.y;
-                            if (typeof heightmap !== "undefined") {
-                                sy = Math.max(sy, heightmap.getHeightFromCoords(sp.x, sp.z) + 0.15);
-                            }
-                            const age = Math.max(0.0, Math.min(1.0, (tEnd - ts) / trailDurSec));
-                            trailPts.push({ x: sp.x, y: sy, z: sp.z, age: age });
+                // Only subtle ballistic arc trace for high-velocity shells/mortars (36, 37, 40)
+                if (type !== 36 && type !== 37 && type !== 40) continue;
+                const tLow = (proj.templateName || "").toLowerCase();
+                if (tLow.includes("smoke") || tLow.includes("flare")) continue;
+                const ptNow = window.sampleProjTrack(proj.id, projTimeSec);
+                if (!ptNow || ptNow.tStart == null) continue;
+                const trailDurSec = 0.55;
+                const tEnd = Math.min(projTimeSec, ptNow.tEnd != null ? ptNow.tEnd : projTimeSec);
+                const tBegin = Math.max(ptNow.tStart, tEnd - trailDurSec);
+                const span = tEnd - tBegin;
+                if (span <= 0.015) continue;
+                const steps = 8;
+                let prev = null;
+                for (let s = 0; s <= steps; s++) {
+                    const ts = tBegin + (s / steps) * span;
+                    const sp = (s === steps) ? ptNow : window.sampleProjTrack(proj.id, ts);
+                    if (!sp) continue;
+                    const age = Math.max(0.0, Math.min(1.0, (tEnd - ts) / trailDurSec));
+                    if (prev) {
+                        const a = Math.pow(1.0 - age, 1.8) * 0.38;
+                        if (a > 0.01) {
+                            this.addLine(prev.x, prev.y, -prev.z, sp.x, sp.y, -sp.z, 0.98, 0.92, 0.76, a);
                         }
                     }
-                } else {
-                    if (!proj._smokeTrail) proj._smokeTrail = [];
-                    const trail = proj._smokeTrail;
-
-                    // Append new position sample if moved
-                    const lastPt = trail.length > 0 ? trail[trail.length - 1] : null;
-                    if (!lastPt || (Math.hypot(px - lastPt.x, py - lastPt.y, pz - lastPt.z) > 0.3)) {
-                        trail.push({ x: px, y: py, z: pz, time: now });
-                    }
-
-                    // Cull samples older than 1.2 seconds
-                    while (trail.length > 0 && (now - trail[0].time) > 1200) {
-                        trail.shift();
-                    }
-                    if (trail.length >= 2) {
-                        trailPts = trail.map((p) => ({
-                            x: p.x, y: p.y, z: p.z,
-                            age: Math.max(0.0, Math.min(1.0, (now - p.time) / 1200.0))
-                        }));
-                    }
-                }
-
-                if (trailPts && trailPts.length >= 2) {
-                    // Draw ribbon segments along the trail (consistent white trail across all projectiles)
-                    const isHandGrenade = (type === 38);
-                    const isBurningSmoke = isBurningSmokeProjectile(type, proj.templateName);
-                    const trR = 0.95;
-                    const trG = 0.95;
-                    const trB = 0.98;
-                    const wScale = isHandGrenade ? 0.55 : (isBurningSmoke ? 0.55 : 1.0);
-                    const aScale = isHandGrenade ? 0.85 : (isBurningSmoke ? 0.60 : 1.0);
-                    for (let j = 0; j < trailPts.length - 1; j++) {
-                        const p1 = trailPts[j];
-                        const p2 = trailPts[j + 1];
-                        const age1 = p1.age;
-                        const age2 = p2.age;
-
-                        const alpha1 = Math.max(0.0, Math.pow(1.0 - age1, 1.5) * 0.75 * aScale);
-                        const alpha2 = Math.max(0.0, Math.pow(1.0 - age2, 1.5) * 0.75 * aScale);
-
-                        if (alpha1 <= 0.01 && alpha2 <= 0.01) continue;
-
-                        // Expanding ribbon width (narrowest right behind projectile, widening with age)
-                        const w1 = (0.12 + age1 * 0.45) * wScale;
-                        const w2 = (0.12 + age2 * 0.45) * wScale;
-
-                        // Draw 3D quad ribbon
-                        const nz1 = -p1.z, nz2 = -p2.z;
-                        this.addTri(p1.x - w1, p1.y, nz1, p1.x + w1, p1.y, nz1, p2.x - w2, p2.y, nz2, trR, trG, trB, (alpha1 + alpha2) * 0.5);
-                        this.addTri(p1.x + w1, p1.y, nz1, p2.x + w2, p2.y, nz2, p2.x - w2, p2.y, nz2, trR, trG, trB, (alpha1 + alpha2) * 0.5);
-
-                        // Vertical ribbon cross for full 3D visibility from any angle
-                        this.addTri(p1.x, p1.y - w1, nz1, p1.x, p1.y + w1, nz1, p2.x, p2.y - w2, nz2, trR, trG, trB, (alpha1 + alpha2) * 0.5);
-                        this.addTri(p1.x, p1.y + w1, nz1, p2.x, p2.y + w2, nz2, p2.x, p2.y - w2, nz2, trR, trG, trB, (alpha1 + alpha2) * 0.5);
-                    }
-                }
-
-                // Glowing rocket engine flare locked to exact projectile position (not ahead!)
-                const tName = (proj.templateName || "").toLowerCase();
-                const isRocket = (type >= 32 && type <= 35) || tName.includes('rpg') || tName.includes('rocket') || tName.includes('missile') || tName.includes('tow') || tName.includes('lat') || tName.includes('hat');
-                if (isRocket) {
-                    this.add3DDebrisParticle(px, py, pz, 0.22, 1.0, 0.9, 0.4, 0.95);
+                    prev = sp;
                 }
             }
         }
-
-        // ---------------------------------------------------------------------
-        // 5f. Volumetric 3D Smoke Screens are rendered by dedicated Smoke3dRenderer
-        //     (js/3d/smoke3d.js) using PR's authentic anim_smoke2ground2.webp sprites.
-        // ---------------------------------------------------------------------
 
         // ---------------------------------------------------------------------
         // 6. Movement Sound Radii (Real-time dynamic update in 3D matching 2D colors)
@@ -2262,10 +2086,16 @@ function getVehicleEyePos(v) {
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
-        // --- PASS 1: Air Vertical Drop Lines (Hardware Depth Tested) ---
+        const isTopDown = !!(renderer3d && renderer3d.isTopDown);
+
+        // --- PASS 1: Air Vertical Drop Lines (No occlusion in Top-Down 3D!) ---
         if (this.lineVertexCount > 0) {
-            gl.enable(gl.DEPTH_TEST);
-            gl.depthFunc(gl.LEQUAL);
+            if (isTopDown) {
+                gl.disable(gl.DEPTH_TEST);
+            } else {
+                gl.enable(gl.DEPTH_TEST);
+                gl.depthFunc(gl.LEQUAL);
+            }
 
             gl.bindBuffer(gl.ARRAY_BUFFER, this.gpu_pos_buffer);
             gl.bufferData(gl.ARRAY_BUFFER, this.positions.subarray(0, this.lineVertexCount * 3), gl.DYNAMIC_DRAW);
@@ -2299,15 +2129,20 @@ function getVehicleEyePos(v) {
                 gl.drawArrays(gl.TRIANGLES, 0, arrowTriCount);
             }
 
-            // --- PASS 3: 3D Ground & Volumetric Overlays (Depth Tested on Roofs/Terrain/Water with Blending) ---
+            // --- PASS 3: 3D Ground & Volumetric Overlays (In Top-Down 3D: disable depth occlusion so lines/cones/trails never clip under hills or buildings!) ---
             if (groundTriCount > 0) {
-                gl.enable(gl.DEPTH_TEST);
-                gl.depthFunc(gl.LEQUAL);
+                if (isTopDown) {
+                    gl.disable(gl.DEPTH_TEST);
+                } else {
+                    gl.enable(gl.DEPTH_TEST);
+                    gl.depthFunc(gl.LEQUAL);
+                }
                 gl.depthMask(false);
                 gl.drawArrays(gl.TRIANGLES, arrowTriCount, groundTriCount);
                 gl.depthMask(true);
             }
         }
+        gl.enable(gl.DEPTH_TEST);
 
         gl.disableVertexAttribArray(this.aPosition);
         gl.disableVertexAttribArray(this.aColor);
