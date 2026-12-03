@@ -122,7 +122,19 @@ class Hud3d extends Initializable {
         const showKitIcons = (typeof options_DrawKitIcons !== "undefined") ? options_DrawKitIcons : true;
         const showAirHeight = (typeof options_DrawVehicleHeight !== "undefined") ? options_DrawVehicleHeight : true;
         const showSpotted = (typeof options_DrawSpottedIndicators !== "undefined") ? options_DrawSpottedIndicators : false;
-        const spottedData = showSpotted ? this.computeSpottedEntities() : null;
+        let spottedData = null;
+        if (showSpotted) {
+            if (curTick != null && this._spottedCacheTick === curTick && this._spottedCacheData) {
+                spottedData = this._spottedCacheData;
+            } else {
+                spottedData = this.computeSpottedEntities();
+                this._spottedCacheTick = curTick;
+                this._spottedCacheData = spottedData;
+            }
+        }
+        const curRenderFrameId = (typeof renderer3d !== "undefined" && renderer3d && renderer3d._renderFrameStamp != null)
+            ? renderer3d._renderFrameStamp
+            : ((typeof entities3dRenderer !== "undefined" && entities3dRenderer) ? entities3dRenderer._cullFrameId : null);
 
         // ---------------------------------------------------------------------
         // 1. Render Floating Player HUD Elements (Health, Kits, Squad Leader Star)
@@ -133,6 +145,7 @@ class Hud3d extends Initializable {
                 if (fpvState && fpvState.active && Number(pId) === fpvState.fpvPlayerId) continue;
                 const p = AllPlayers[pId];
                 if (!p || p.isJoining) continue;
+                if (typeof window !== "undefined" && window.RTS_ACTIVE && window.rtsFog && !window.rtsFog.isEntityVisibleToPlayer(p)) continue;
 
                 // RULE: If player is inside a vehicle, do NOT draw floating kit/health on soldier
                 if (p.vehicleid >= 0) continue;
@@ -188,35 +201,54 @@ class Hud3d extends Initializable {
                 let pz = (typeof p.getZ === "function") ? p.getZ() : p.Z;
                 if (px == null || isNaN(px) || pz == null || isNaN(pz)) continue;
 
-                let gh = (typeof heightmap !== "undefined") ? heightmap.getHeightFromCoords(px, pz) : 0;
-                let supportY = gh;
-                if (typeof buildingHeightmap !== "undefined" && buildingHeightmap.initialized && typeof buildingHeightmap.getSupportSurfaceY === "function") {
-                    supportY = buildingHeightmap.getSupportSurfaceY(px, py, pz, gh);
-                }
-                const relY = py - supportY;
-                const spdKmh = (typeof getEntitySpeedKmh === "function") ? getEntitySpeedKmh(p) : 0;
-
-                let stance = "stand";
-                const forcedDbgStance = (typeof window !== "undefined" && window._debugForcedStances) ? window._debugForcedStances[Number(p.id != null ? p.id : pId)] : null;
-                if (forcedDbgStance) {
-                    stance = forcedDbgStance;
-                } else if (spdKmh >= 6.0) {
-                    stance = "stand";
-                } else if (spdKmh >= 1.8) {
-                    stance = (relY <= 0.65) ? "crouch" : "stand";
+                const isTopDown = isTopDownMode;
+                let stance, floorY;
+                if (curRenderFrameId != null && p._hudCachedFrameId === curRenderFrameId && p._hudCachedFloorY != null) {
+                    // Zero-cost reuse of exact floorY & stance already resolved by entities3d.draw() this frame
+                    floorY = p._hudCachedFloorY;
+                    stance = p._hudCachedStance || "stand";
                 } else {
-                    if (relY <= 0.25) {
-                        stance = "prone";
-                    } else if (relY <= 0.65) {
-                        stance = "crouch";
-                    } else {
-                        stance = "stand";
+                    // Culled from 3D mesh pass -> quick screen projection BEFORE any 3D building triangle lookup!
+                    if (!this.worldToScreen(px, py + 1.4, pz)) continue;
+                    const gh = (typeof heightmap !== "undefined") ? heightmap.getHeightFromCoords(px, pz) : 0;
+                    let supportY = gh;
+                    if (typeof buildingHeightmap !== "undefined" && buildingHeightmap.initialized && typeof buildingHeightmap.getSupportSurfaceY === "function") {
+                        const bhKey = buildingHeightmap._mapKey || "";
+                        const sc = p._supCache;
+                        if (sc && sc.mapKey === bhKey &&
+                            Math.abs(px - sc.x) < 0.025 &&
+                            Math.abs(py - sc.y) < 0.025 &&
+                            Math.abs(pz - sc.z) < 0.025) {
+                            supportY = sc.val;
+                        } else {
+                            supportY = buildingHeightmap.getSupportSurfaceY(px, py, pz, gh);
+                            p._supCache = { mapKey: bhKey, x: px, y: py, z: pz, val: supportY };
+                        }
                     }
-                }
+                    const relY = py - supportY;
+                    const spdKmh = (typeof getEntitySpeedKmh === "function") ? getEntitySpeedKmh(p) : 0;
 
-                const isTopDown = !!(typeof renderer3d !== "undefined" && renderer3d && renderer3d.isTopDown);
-                const stancePelvisOffset = (stance === "prone") ? 0.15 : ((stance === "crouch") ? 0.50 : 0.85);
-                const floorY = Math.max(supportY, py - stancePelvisOffset);
+                    stance = "stand";
+                    const forcedDbgStance = (typeof window !== "undefined" && window._debugForcedStances) ? window._debugForcedStances[Number(p.id != null ? p.id : pId)] : null;
+                    if (forcedDbgStance) {
+                        stance = forcedDbgStance;
+                    } else if (spdKmh >= 6.0) {
+                        stance = "stand";
+                    } else if (spdKmh >= 1.8) {
+                        stance = (relY <= 0.65) ? "crouch" : "stand";
+                    } else {
+                        if (relY <= 0.25) {
+                            stance = "prone";
+                        } else if (relY <= 0.65) {
+                            stance = "crouch";
+                        } else {
+                            stance = "stand";
+                        }
+                    }
+
+                    const stancePelvisOffset = (stance === "prone") ? 0.15 : ((stance === "crouch") ? 0.50 : 0.85);
+                    floorY = Math.max(supportY, py - stancePelvisOffset);
+                }
                 // Raise Free-3D anchor cleanly above soldier heads and shoulder-mounted AT/AA launchers
                 const headElevation = isTopDown
                     ? ((stance === "prone") ? 0.80 : ((stance === "crouch") ? 1.30 : 1.80))
@@ -302,14 +334,23 @@ class Hud3d extends Initializable {
                     ctx.strokeStyle = teamDarkBorder;
                     ctx.stroke();
 
-                    // Kit Icon inside badge (render crisp black silhouette when selected on white circle so it never washes out)
+                    // Kit Icon inside badge (cached black silhouette avoids expensive per-frame ctx.filter)
                     if (showKitIcons && p.ns_kitImage && p.ns_kitImage.complete && p.ns_kitImage.naturalWidth > 0) {
                         const iconInnerSize = Math.round(13 * finalScale);
                         if (isSelectedP) {
-                            ctx.save();
-                            ctx.filter = "brightness(0)";
-                            ctx.drawImage(p.ns_kitImage, badgeX - iconInnerSize * 0.5, badgeY - iconInnerSize * 0.5, iconInnerSize, iconInnerSize);
-                            ctx.restore();
+                            let sil = p.ns_kitImage._blackSilCanvas;
+                            if (!sil) {
+                                sil = document.createElement("canvas");
+                                sil.width = p.ns_kitImage.naturalWidth || 32;
+                                sil.height = p.ns_kitImage.naturalHeight || 32;
+                                const sctx = sil.getContext("2d");
+                                sctx.drawImage(p.ns_kitImage, 0, 0, sil.width, sil.height);
+                                sctx.globalCompositeOperation = "source-in";
+                                sctx.fillStyle = "#000000";
+                                sctx.fillRect(0, 0, sil.width, sil.height);
+                                p.ns_kitImage._blackSilCanvas = sil;
+                            }
+                            ctx.drawImage(sil, badgeX - iconInnerSize * 0.5, badgeY - iconInnerSize * 0.5, iconInnerSize, iconInnerSize);
                         } else {
                             ctx.drawImage(p.ns_kitImage, badgeX - iconInnerSize * 0.5, badgeY - iconInnerSize * 0.5, iconInnerSize, iconInnerSize);
                         }
@@ -520,6 +561,10 @@ class Hud3d extends Initializable {
                 if (fpvState && fpvState.active && Number(vId) === fpvState.fpvVehicleId) continue;
                 const v = AllVehicles[vId];
                 if (!v || v.isClimbingVehicle) continue;
+                if (typeof window !== "undefined" && window.RTS_ACTIVE) {
+                    if (v.health <= 0) continue;
+                    if (window.rtsFog && !window.rtsFog.isEntityVisibleToPlayer(v)) continue;
+                }
                 if (!showEmptyVehicles && (!v.Passengers || v.Passengers.size === 0)) continue;
 
                 // Lock directly to the exact rendered 3D chassis pose (zero trailing lag or teleport-jumping on fast jets & helicopters)
@@ -570,56 +615,83 @@ class Hud3d extends Initializable {
                         const iconX = Math.round(iconCX - iconSize * 0.5);
                         const iconY = Math.round(iconCY - iconSize * 0.5);
 
+                        // Pre-bake soft drop shadow ONCE per vehicle icon instead of running Canvas2D shadowBlur every frame!
+                        let drawVehSprite = iconImg;
+                        const padPx = 5;
+                        const iw = iconImg.naturalWidth || iconImg.width || 32;
+                        const ih = iconImg.naturalHeight || iconImg.height || 32;
+                        if (iw > 0 && ih > 0) {
+                            if (!iconImg._shadowBakedCanvas) {
+                                const sc = document.createElement("canvas");
+                                sc.width = iw + padPx * 2;
+                                sc.height = ih + padPx * 2;
+                                const sctx = sc.getContext("2d");
+                                sctx.shadowColor = "rgba(0, 0, 0, 0.85)";
+                                sctx.shadowBlur = 4;
+                                sctx.shadowOffsetX = 0;
+                                sctx.shadowOffsetY = 1;
+                                sctx.drawImage(iconImg, padPx, padPx, iw, ih);
+                                iconImg._shadowBakedCanvas = sc;
+                                iconImg._shadowPadRatio = padPx / iw;
+                            }
+                            drawVehSprite = iconImg._shadowBakedCanvas;
+                        }
+                        const spriteExtra = (drawVehSprite !== iconImg) ? Math.round(iconSize * (iconImg._shadowPadRatio || 0)) : 0;
+                        const drawSize = iconSize + spriteExtra * 2;
+
                         ctx.save();
-                        ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
-                        ctx.shadowBlur = 4;
-                        ctx.shadowOffsetX = 0;
-                        ctx.shadowOffsetY = 1;
 
                         if (isTopDownVeh) {
-                            // Draw 2D-style Driver & Gunner vision cones underneath vehicle icon in Top-Down 3D!
+                            const vRotDeg = (typeof v.getRotation === "function") ? v.getRotation() : (v.rotation || 0);
+                            // Draw 2D-style Driver (live hull heading!) & Gunner (live turret heading!) vision cones underneath vehicle icon in Top-Down 3D!
+                            // Uses local screen-space pixel scale so long 260m gunner cones NEVER disappear when zoomed in!
                             if (v.Passengers && v.Passengers.size > 0 && typeof AllPlayers !== "undefined") {
                                 const isSelVeh = (typeof SelectedVehicle !== "undefined" && (vId == SelectedVehicle || v.id == SelectedVehicle));
                                 const coneCol = (v.team === 1) ? "#ff3300" : "#2299ff";
-                                const drawTopDownVehCone = (rotDeg, rangeM, halfArcRad) => {
+                                const pRef = this.worldToScreen(vx + 4.0, vy, vz);
+                                const pxPerM = pRef ? (Math.hypot(pRef.x - vehProj.x, pRef.y - vehProj.y) / 4.0) : 1.0;
+
+                                const drawTopDownVehCone = (rotDeg, rangeM, halfArcRad, fillAlpha = 0.22) => {
                                     const rRad = (rotDeg || 0) * Math.PI / 180.0;
-                                    const pL = this.worldToScreen(vx + Math.sin(rRad - halfArcRad) * rangeM, vy, vz + Math.cos(rRad - halfArcRad) * rangeM);
-                                    const pC = this.worldToScreen(vx + Math.sin(rRad) * rangeM, vy, vz + Math.cos(rRad) * rangeM);
-                                    const pR = this.worldToScreen(vx + Math.sin(rRad + halfArcRad) * rangeM, vy, vz + Math.cos(rRad + halfArcRad) * rangeM);
-                                    if (!pL || !pR) return;
+                                    const pDir = this.worldToScreen(vx + Math.sin(rRad) * 4.0, vy, vz + Math.cos(rRad) * 4.0);
+                                    if (!pDir) return;
+                                    const dx = pDir.x - vehProj.x;
+                                    const dy = pDir.y - vehProj.y;
+                                    if (dx * dx + dy * dy < 1e-4) return;
+                                    const dirAng = Math.atan2(dy, dx);
+                                    const rPx = Math.max(14, Math.min(2400, rangeM * pxPerM));
+                                    const innerPx = Math.max(4, Math.min(18, iconSize * 0.32));
                                     ctx.save();
-                                    ctx.shadowBlur = 0;
                                     ctx.beginPath();
-                                    ctx.moveTo(iconCX, iconCY);
-                                    ctx.lineTo(pL.x, pL.y);
-                                    if (pC) ctx.quadraticCurveTo(pC.x, pC.y, pR.x, pR.y);
-                                    else ctx.lineTo(pR.x, pR.y);
+                                    ctx.arc(iconCX, iconCY, rPx, dirAng - halfArcRad, dirAng + halfArcRad, false);
+                                    ctx.arc(iconCX, iconCY, innerPx, dirAng + halfArcRad, dirAng - halfArcRad, true);
                                     ctx.closePath();
-                                    ctx.globalAlpha = 0.22;
+                                    ctx.globalAlpha = fillAlpha;
                                     ctx.fillStyle = coneCol;
                                     ctx.fill();
-                                    ctx.globalAlpha = 0.55;
+                                    ctx.globalAlpha = Math.min(0.75, fillAlpha * 2.5);
                                     ctx.strokeStyle = coneCol;
-                                    ctx.lineWidth = 1.2;
+                                    ctx.lineWidth = 1.25;
                                     ctx.stroke();
                                     ctx.restore();
                                 };
-                                const gRotOk = (typeof gunnerRotationSupported === "undefined" || gunnerRotationSupported);
                                 for (const rawPid of v.Passengers) {
                                     const pidNum = Number((typeof rawPid === "object" && rawPid !== null) ? rawPid.id : rawPid);
                                     const crew = AllPlayers[pidNum];
                                     if (!crew || !crew.isAlive) continue;
-                                    const cRot = (typeof crew.getRotation === "function") ? crew.getRotation() : (crew.rotation || 0);
                                     if (crew.vehicleSlot === 0) {
-                                        drawTopDownVehCone(cRot, 22.0, 0.15 * Math.PI);
-                                    } else if (crew.vehicleSlot === 1 && gRotOk) {
-                                        drawTopDownVehCone(cRot, isSelVeh ? 260.0 : 65.0, (isSelVeh ? 0.012 : 0.025) * Math.PI);
+                                        // Driver uses live vehicle hull heading (crew.rotation stays frozen at pre-entry foot heading!)
+                                        drawTopDownVehCone(vRotDeg, isSelVeh ? 34.0 : 22.0, 0.16 * Math.PI, 0.20);
+                                    } else if (crew.vehicleSlot === 1) {
+                                        const gRot = (typeof crew.getRotation === "function") ? crew.getRotation() : (crew.rotation || vRotDeg);
+                                        if (gRot != null && !isNaN(gRot)) {
+                                            drawTopDownVehCone(gRot, isSelVeh ? 260.0 : 75.0, (isSelVeh ? 0.035 : 0.045) * Math.PI, isSelVeh ? 0.28 : 0.22);
+                                        }
                                     }
                                 }
                             }
 
                             // Rotate vehicle icon in Top-Down 3D to match live world heading (exact 2D map clarity!)
-                            const vRotDeg = (typeof v.getRotation === "function") ? v.getRotation() : (v.rotation || 0);
                             const vRad = (vRotDeg || 0) * Math.PI / 180.0;
                             const fwdP = this.worldToScreen(vx + Math.sin(vRad) * 4.0, vy, vz + Math.cos(vRad) * 4.0);
                             let scrAng = 0.0;
@@ -632,9 +704,9 @@ class Hud3d extends Initializable {
                             }
                             ctx.translate(iconCX, iconCY);
                             ctx.rotate(scrAng);
-                            ctx.drawImage(iconImg, -iconSize * 0.5, -iconSize * 0.5, iconSize, iconSize);
+                            ctx.drawImage(drawVehSprite, -drawSize * 0.5, -drawSize * 0.5, drawSize, drawSize);
                         } else {
-                            ctx.drawImage(iconImg, iconX, iconY, iconSize, iconSize);
+                            ctx.drawImage(drawVehSprite, iconX - spriteExtra, iconY - spriteExtra, drawSize, drawSize);
                         }
                         ctx.restore();
 
@@ -791,6 +863,7 @@ class Hud3d extends Initializable {
             for (const fobId in AllFobs) {
                 const fob = AllFobs[fobId];
                 if (!fob) continue;
+                if (typeof window !== "undefined" && window.RTS_ACTIVE && window.rtsFog && !window.rtsFog.isEntityVisibleToPlayer(fob)) continue;
                 let groundY = (typeof heightmap !== "undefined") ? heightmap.getHeightFromCoords(fob.X, fob.Z) : 0;
                 const objY = (typeof fob.Y === "number") ? fob.Y : parseFloat(fob.Y);
                 const baseElevY = (Number.isFinite(objY) && objY > groundY + 0.25) ? objY : groundY;
@@ -996,6 +1069,38 @@ class Hud3d extends Initializable {
             ctx.textBaseline = "middle";
             ctx.fillText(text, this.canvas.width / 2, by + (bh / 2));
             ctx.restore();
+        }
+
+        // Cow Mode Easter Egg Notification Banner (2.5s visual feedback)
+        if (typeof window !== "undefined" && window.cowMode && window.cowMode.notifyText &&
+            (performance.now() - window.cowMode.notifyTime < 2500)) {
+            const elapsed = performance.now() - window.cowMode.notifyTime;
+            const alpha = elapsed > 1900 ? Math.max(0, 1.0 - ((elapsed - 1900) / 600)) : 1.0;
+            ctx.save();
+            ctx.font = "bold 12px 'Segoe UI', Arial, sans-serif";
+            const text = window.cowMode.notifyText;
+            const tw = ctx.measureText(text).width;
+            const bw = tw + 26;
+            const bh = 26;
+            const bx = Math.round((this.canvas.width / 2) - (bw / 2));
+            const by = this.canvas.height - 116;
+
+            ctx.fillStyle = `rgba(23, 35, 34, ${0.93 * alpha})`;
+            ctx.fillRect(bx, by, bw, bh);
+            ctx.strokeStyle = window._cowMode ? `rgba(110, 220, 110, ${alpha})` : `rgba(140, 140, 140, ${alpha})`;
+            ctx.lineWidth = 1.2;
+            ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+
+            ctx.fillStyle = `rgba(239, 239, 241, ${alpha})`;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(text, this.canvas.width / 2, by + (bh / 2));
+            ctx.restore();
+            anyIconMoving = true;
+        }
+
+        if (typeof window !== "undefined" && window.RTS_ACTIVE && window.rtsEngine && typeof window.rtsEngine.drawCanvasOverlays === "function") {
+            window.rtsEngine.drawCanvasOverlays(ctx);
         }
 
         if (typeof window !== "undefined" && window.DebugLab && typeof window.DebugLab.draw3DHud === "function") {

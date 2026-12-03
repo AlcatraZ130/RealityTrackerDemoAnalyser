@@ -1352,6 +1352,9 @@ class Entities3dRenderer extends Initializable {
     }
 
     _getContinuousPlaybackTimeSec() {
+        if (typeof window !== "undefined" && window.RTS_ACTIVE && window.rtsEngine) {
+            return window.rtsEngine.simTimeSec;
+        }
         const tArr = (typeof tickToTime !== "undefined" && tickToTime && tickToTime.length > 0) ? tickToTime : null;
         const tIdx = (typeof Tick_Current !== "undefined") ? Tick_Current : 0;
         const fracNow = (typeof interpolation_CurrentAmount === "number" && Number.isFinite(interpolation_CurrentAmount))
@@ -1399,8 +1402,10 @@ class Entities3dRenderer extends Initializable {
         const hasHm = (typeof heightmap !== "undefined" && heightmap && heightmap.initialized);
         const hasBh = (typeof buildingHeightmap !== "undefined" && buildingHeightmap && buildingHeightmap.initialized && typeof buildingHeightmap.getSupportSurfaceY === "function");
 
-        // Sample pre-simulated zero-phase offline motion track (Jets, Helicopters, and Impact-Preserving Ground Vehicles)
-        const preTrack = (!isDeployable && v.trackMode && typeof window.sampleVehicleTrack === "function")
+        const isRtsActive = (typeof window !== "undefined" && !!window.RTS_ACTIVE);
+
+        // Sample pre-simulated zero-phase offline motion track (disabled in RTS live simulation)
+        const preTrack = (!isRtsActive && !isDeployable && v.trackMode && typeof window.sampleVehicleTrack === "function")
             ? window.sampleVehicleTrack(v.id, this._getContinuousPlaybackTimeSec())
             : null;
 
@@ -1428,39 +1433,53 @@ class Entities3dRenderer extends Initializable {
                     suspPitch = preTrack.pitch;
                     suspRoll = preTrack.roll;
                 }
-                const gRad = (rotDeg * Math.PI / 180);
-                const fGX = Math.sin(gRad), fGZ = Math.cos(gRad);
-                const rGX = fGZ, rGZ = -fGX;
+                const sc = v._groundSupCache;
+                const bhMapKey = hasBh ? (buildingHeightmap._mapKey || "") : "";
+                if (sc && sc.mapKey === bhMapKey &&
+                    Math.abs(targetX - sc.x) < 0.015 &&
+                    Math.abs(posY - sc.y) < 0.025 &&
+                    Math.abs(targetZ - sc.z) < 0.015 &&
+                    Math.abs(rotDeg - sc.rot) < 0.08) {
+                    targetY = sc.targetY;
+                    targetPitch = sc.terrainPitch + suspPitch;
+                    targetRoll = sc.terrainRoll + suspRoll;
+                } else {
+                    const gRad = (rotDeg * Math.PI / 180);
+                    const fGX = Math.sin(gRad), fGZ = Math.cos(gRad);
+                    const rGX = fGZ, rGZ = -fGX;
 
-                const groundCenter = hasHm ? heightmap.getHeightFromCoords(targetX, targetZ) : posY;
-                const supportCenter = this._sampleVehicleSupportY(targetX, posY, targetZ, hasHm, hasBh, true);
+                    const groundCenter = hasHm ? heightmap.getHeightFromCoords(targetX, targetZ) : posY;
+                    const supportCenter = this._sampleVehicleSupportY(targetX, posY, targetZ, hasHm, hasBh, true);
 
-                if (posY <= supportCenter + 2.4) {
-                    const onStructure = (supportCenter > groundCenter + 0.35);
-                    const pitchSampleHalfL = Math.max(2.0, halfLen);
-                    const rollSampleHalfW = Math.max(1.25, halfWidth);
+                    let terrainPitch = 0.0;
+                    let terrainRoll = 0.0;
+                    if (posY <= supportCenter + 2.4) {
+                        const onStructure = (supportCenter > groundCenter + 0.35);
+                        const pitchSampleHalfL = Math.max(2.0, halfLen);
+                        const rollSampleHalfW = Math.max(1.25, halfWidth);
 
-                    const frontLeftY = this._sampleVehicleSupportY(targetX + fGX * pitchSampleHalfL - rGX * rollSampleHalfW, posY, targetZ + fGZ * pitchSampleHalfL - rGZ * rollSampleHalfW, hasHm, hasBh, onStructure);
-                    const frontRightY = this._sampleVehicleSupportY(targetX + fGX * pitchSampleHalfL + rGX * rollSampleHalfW, posY, targetZ + fGZ * pitchSampleHalfL + rGZ * rollSampleHalfW, hasHm, hasBh, onStructure);
-                    const rearLeftY = this._sampleVehicleSupportY(targetX - fGX * pitchSampleHalfL - rGX * rollSampleHalfW, posY, targetZ - fGZ * pitchSampleHalfL - rGZ * rollSampleHalfW, hasHm, hasBh, onStructure);
-                    const rearRightY = this._sampleVehicleSupportY(targetX - fGX * pitchSampleHalfL + rGX * rollSampleHalfW, posY, targetZ - fGZ * pitchSampleHalfL + rGZ * rollSampleHalfW, hasHm, hasBh, onStructure);
+                        const frontLeftY = this._sampleVehicleSupportY(targetX + fGX * pitchSampleHalfL - rGX * rollSampleHalfW, posY, targetZ + fGZ * pitchSampleHalfL - rGZ * rollSampleHalfW, hasHm, hasBh, onStructure);
+                        const frontRightY = this._sampleVehicleSupportY(targetX + fGX * pitchSampleHalfL + rGX * rollSampleHalfW, posY, targetZ + fGZ * pitchSampleHalfL + rGZ * rollSampleHalfW, hasHm, hasBh, onStructure);
+                        const rearLeftY = this._sampleVehicleSupportY(targetX - fGX * pitchSampleHalfL - rGX * rollSampleHalfW, posY, targetZ - fGZ * pitchSampleHalfL - rGZ * rollSampleHalfW, hasHm, hasBh, onStructure);
+                        const rearRightY = this._sampleVehicleSupportY(targetX - fGX * pitchSampleHalfL + rGX * rollSampleHalfW, posY, targetZ - fGZ * pitchSampleHalfL + rGZ * rollSampleHalfW, hasHm, hasBh, onStructure);
 
-                    const avgFront = (frontLeftY + frontRightY) * 0.5;
-                    const avgRear = (rearLeftY + rearRightY) * 0.5;
-                    const avgRight = (frontRightY + rearRightY) * 0.5;
-                    const avgLeft = (frontLeftY + rearLeftY) * 0.5;
+                        const avgFront = (frontLeftY + frontRightY) * 0.5;
+                        const avgRear = (rearLeftY + rearRightY) * 0.5;
+                        const avgRight = (frontRightY + rearRightY) * 0.5;
+                        const avgLeft = (frontLeftY + rearLeftY) * 0.5;
 
-                    const supportAvgY = (supportCenter * 0.5) + ((avgFront + avgRear) * 0.25);
-                    targetY = supportAvgY + groundOffset;
+                        const supportAvgY = (supportCenter * 0.5) + ((avgFront + avgRear) * 0.25);
+                        targetY = supportAvgY + groundOffset;
 
-                    const terrainPitch = Math.atan2(avgFront - avgRear, pitchSampleHalfL * 2.0);
-                    let terrainRoll = Math.atan2(avgRight - avgLeft, rollSampleHalfW * 2.0);
-                    if (Math.abs(terrainRoll) < 0.015) terrainRoll = 0.0;
-
+                        terrainPitch = Math.atan2(avgFront - avgRear, pitchSampleHalfL * 2.0);
+                        terrainRoll = Math.atan2(avgRight - avgLeft, rollSampleHalfW * 2.0);
+                        if (Math.abs(terrainRoll) < 0.015) terrainRoll = 0.0;
+                    } else {
+                        targetY = posY + groundOffset;
+                    }
+                    v._groundSupCache = { mapKey: bhMapKey, x: targetX, y: posY, z: targetZ, rot: rotDeg, targetY, terrainPitch, terrainRoll };
                     targetPitch = terrainPitch + suspPitch;
                     targetRoll = terrainRoll + suspRoll;
-                } else {
-                    targetY = posY + groundOffset;
                 }
             } else {
                 // ---- FLYING VEHICLE (Jets, Helicopters, UAVs): Pre-Simulated Zero-Phase Offline Tracks ----
@@ -1509,6 +1528,17 @@ class Entities3dRenderer extends Initializable {
                         const rearY = this._sampleVehicleSupportY(posX - fGX * halfLen, posY, posZ - fGZ * halfLen, hasHm, hasBh, onStructure);
                         targetPitch = Math.atan2(frontY - rearY, halfLen * 2.0);
                         targetRoll = 0.0;
+                    } else if (isRtsActive) {
+                        // Direct live RTS flight pose (no stale demo tick spline history!)
+                        isAirborneAircraft = true;
+                        const spd = Math.hypot(v._rtsVelX || 0, v._rtsVelZ || 0);
+                        isJetAircraft = spd > 55.0;
+                        const airBlend = Math.max(0.0, Math.min(1.0, (altAboveGround - 1.2) / 3.2));
+                        targetX = posX;
+                        targetY = Math.max(minAirY, posY);
+                        targetZ = posZ;
+                        targetPitch = (isJetAircraft ? 0.0 : -Math.min(0.22, spd * 0.0055)) * airBlend;
+                        targetRoll = Math.max(-0.45, Math.min(0.45, (v._rtsTurnRate || 0) * 0.18)) * airBlend;
                     } else {
                         isAirborneAircraft = true;
                         const kin = this._estimateAircraftKinematics(v, posX, posY, posZ, rotDeg, safeDt);
@@ -1570,24 +1600,23 @@ class Entities3dRenderer extends Initializable {
         }
 
         const yawRad = -(rotDeg * Math.PI / 180);
-        const modelMatrix = mat4.create();
+        const modelMatrix = v._modelMatBuf || (v._modelMatBuf = mat4.create());
+        mat4.identity(modelMatrix);
         mat4.translate(modelMatrix, modelMatrix, [v._smoothX, v._smoothY, -v._smoothZ]);
         mat4.rotateY(modelMatrix, modelMatrix, yawRad);
         if (Math.abs(v._smoothPitch) > 0.001) mat4.rotateX(modelMatrix, modelMatrix, v._smoothPitch);
         if (Math.abs(v._smoothRoll) > 0.001) mat4.rotateZ(modelMatrix, modelMatrix, v._smoothRoll);
 
-        const pose = {
-            posX: v._smoothX,
-            smoothY: v._smoothY,
-            posZ: v._smoothZ,
-            rotDeg,
-            yawRad,
-            smoothPitch: v._smoothPitch,
-            smoothRoll: v._smoothRoll,
-            modelMatrix
-        };
+        const pose = v._poseCache || (v._poseCache = { posX: 0, smoothY: 0, posZ: 0, rotDeg: 0, yawRad: 0, smoothPitch: 0, smoothRoll: 0, modelMatrix });
+        pose.posX = v._smoothX;
+        pose.smoothY = v._smoothY;
+        pose.posZ = v._smoothZ;
+        pose.rotDeg = rotDeg;
+        pose.yawRad = yawRad;
+        pose.smoothPitch = v._smoothPitch;
+        pose.smoothRoll = v._smoothRoll;
+        pose.modelMatrix = modelMatrix;
         v._poseFrameStamp = frameStamp;
-        v._poseCache = pose;
         return pose;
     }
 
@@ -1857,6 +1886,10 @@ class Entities3dRenderer extends Initializable {
             for (const vId in AllVehicles) {
                 const v = AllVehicles[vId];
                 if (!v) continue;
+                if (typeof window !== "undefined" && window.RTS_ACTIVE) {
+                    if (v.health < 0) continue; // Rendered by drawVehicleWrecks
+                    if (window.rtsFog && !window.rtsFog.isEntityVisibleToPlayer(v)) continue;
+                }
                 if (!showEmptyVehicles && (!v.Passengers || v.Passengers.size === 0)) continue;
                 if (v.isClimbingVehicle) continue;
 
@@ -1945,9 +1978,14 @@ class Entities3dRenderer extends Initializable {
                     turretPitchRad = this.getVehicleTurretPitchRad(v, pose.posX, pose.smoothY + 2.0, pose.posZ);
                 }
 
-                // Render Vehicle Model (with animated rotors, wheels & smooth turret yaw/pitch — painted metal specular)
+                // Render Vehicle Model (or Cow Mode vehicle with category mechanical parts!)
                 if (this.uMaterialSpec !== null) gl.uniform1f(this.uMaterialSpec, 0.72);
-                this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, turretRelYawRad, allowVehTex, !isFpvVehicle, hideFpvHull, null, animState, turretPitchRad);
+                const drewCowVeh = (typeof window !== "undefined" && window._cowMode && window.cowMode)
+                    ? window.cowMode.renderCowVehicle(this, v, meshKey, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, turretRelYawRad, allowVehTex, !isFpvVehicle, hideFpvHull, animState, turretPitchRad)
+                    : false;
+                if (!drewCowVeh) {
+                    this.renderSingleMesh(activeMesh, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, turretRelYawRad, allowVehTex, !isFpvVehicle, hideFpvHull, null, animState, turretPitchRad);
+                }
 
                 // Render visible vehicle passengers inside/on vehicle (skip animating crews behind camera, in fog, or occluded!)
                 if (v.Passengers && (v.Passengers.size > 0 || v.Passengers.length > 0) && typeof AllPlayers !== "undefined") {
@@ -2033,6 +2071,7 @@ class Entities3dRenderer extends Initializable {
             for (const pId in AllPlayers) {
                 const p = AllPlayers[pId];
                 if (!p || p.isJoining) continue;
+                if (typeof window !== "undefined" && window.RTS_ACTIVE && window.rtsFog && !window.rtsFog.isEntityVisibleToPlayer(p)) continue;
 
                 const inVeh = (p.vehicleid != null && p.vehicleid !== "" && !isNaN(p.vehicleid) && Number(p.vehicleid) >= 0);
                 let climbVeh = null;
@@ -2060,20 +2099,33 @@ class Entities3dRenderer extends Initializable {
                 if (posX == null || isNaN(posX) || posZ == null || isNaN(posZ)) continue;
 
                 const terrainH = hasHm ? heightmap.getHeightFromCoords(posX, posZ) : 0;
-                const supportY = hasSupportSolver ? buildingHeightmap.getSupportSurfaceY(posX, posY, posZ, terrainH) : terrainH;
-                const relSurfaceY = posY - supportY;
-
                 const playerNumId = Number(p.id != null ? p.id : pId);
                 const isFpvPlayer = !!(fpvState && fpvState.active && playerNumId === Number(fpvState.fpvPlayerId));
                 const isSelected = (!isFpvPlayer && typeof SelectedPlayer !== "undefined" && SelectedPlayer == p.id);
                 const isSquad = (typeof SelectedSquadTeam !== "undefined" && typeof SelectedSquadNumber !== "undefined" &&
                                  p.team == SelectedSquadTeam && p.squad == SelectedSquadNumber);
 
-                // Fast 4-stage visibility culler (zoom-aware max range so zooming in with optics shows distant soldiers!)
+                // Fast 4-stage visibility culler BEFORE expensive 3D building triangle support lookup!
                 const soldierMaxRange = Math.min(this._cullFogDist || 1600.0, 280.0 * (this._cullZoomScale || 1.0));
-                if (this._isSoldierVisibilityCulled(p, posX, Math.max(posY, supportY), posZ, isSelected, isFpvPlayer, isWallhack, soldierMaxRange)) {
+                if (this._isSoldierVisibilityCulled(p, posX, Math.max(posY, terrainH), posZ, isSelected, isFpvPlayer, isWallhack, soldierMaxRange)) {
                     continue;
                 }
+
+                let supportY = terrainH;
+                if (hasSupportSolver) {
+                    const bhKey = buildingHeightmap._mapKey || "";
+                    const sc = p._supCache;
+                    if (sc && sc.mapKey === bhKey &&
+                        Math.abs(posX - sc.x) < 0.025 &&
+                        Math.abs(posY - sc.y) < 0.025 &&
+                        Math.abs(posZ - sc.z) < 0.025) {
+                        supportY = sc.val;
+                    } else {
+                        supportY = buildingHeightmap.getSupportSurfaceY(posX, posY, posZ, terrainH);
+                        p._supCache = { mapKey: bhKey, x: posX, y: posY, z: posZ, val: supportY };
+                    }
+                }
+                const relSurfaceY = posY - supportY;
 
                 let rotDeg;
                 if (climbVeh) {
@@ -2185,13 +2237,25 @@ class Entities3dRenderer extends Initializable {
                     continue;
                 }
 
-                // Step 1: Initial Wall Push-Out (keeps torso/legs & prone lateral flanks out of building walls)
+                // Step 1: Initial Wall Push-Out (cached for stationary soldiers to avoid redundant triangle/segment scans)
                 let colX = posX;
                 let colZ = posZ;
                 if (hasWallSolver) {
-                    const wr = buildingHeightmap.resolveSoldierWallCollision(posX, floorY, posZ, stance, rotDeg, 0.68);
-                    colX = wr.x;
-                    colZ = wr.z;
+                    const bhKey = buildingHeightmap._mapKey || "";
+                    const wc = p._wallCache;
+                    if (wc && wc.mapKey === bhKey && wc.stance === stance &&
+                        Math.abs(posX - wc.x) < 0.025 &&
+                        Math.abs(floorY - wc.y) < 0.025 &&
+                        Math.abs(posZ - wc.z) < 0.025 &&
+                        Math.abs(rotDeg - wc.rot) < 2.0) {
+                        colX = wc.rx;
+                        colZ = wc.rz;
+                    } else {
+                        const wr = buildingHeightmap.resolveSoldierWallCollision(posX, floorY, posZ, stance, rotDeg, 0.68);
+                        colX = wr.x;
+                        colZ = wr.z;
+                        p._wallCache = { mapKey: bhKey, x: posX, y: floorY, z: posZ, stance, rot: rotDeg, rx: colX, rz: colZ };
+                    }
                 }
 
                 // Smooth predictive horizontal yaw alignment toward target / projectile launch direction (zero snapping!)
@@ -2291,23 +2355,37 @@ class Entities3dRenderer extends Initializable {
                 const finalX = s.rawX + p.ns_colOffX;
                 const finalZ = s.rawZ + p.ns_colOffZ;
 
-                // Re-sample supporting surface at corrected (finalX, finalZ) so feet never clip floors/stairs/terrain
-                const finalTerrainH = hasHm ? heightmap.getHeightFromCoords(finalX, finalZ) : 0;
-                const finalSupportY = hasSupportSolver
-                    ? buildingHeightmap.getSupportSurfaceY(finalX, s.rawY, finalZ, finalTerrainH)
-                    : finalTerrainH;
+                // Re-sample supporting surface only if collision shifted XZ noticeably (otherwise reuse initial supportY!)
+                const shiftedSq = (finalX - s.rawX) * (finalX - s.rawX) + (finalZ - s.rawZ) * (finalZ - s.rawZ);
+                let finalTerrainH, finalSupportY;
+                if (shiftedSq > 0.0009) {
+                    finalTerrainH = hasHm ? heightmap.getHeightFromCoords(finalX, finalZ) : 0;
+                    finalSupportY = hasSupportSolver
+                        ? buildingHeightmap.getSupportSurfaceY(finalX, s.rawY, finalZ, finalTerrainH)
+                        : finalTerrainH;
+                } else {
+                    finalTerrainH = hasHm ? heightmap.getHeightFromCoords(finalX, finalZ) : 0;
+                    finalSupportY = (p._supCache && p._supCache.val != null) ? p._supCache.val : finalTerrainH;
+                }
                 const stancePelvisOffset = (s.stance === "prone") ? 0.15 : ((s.stance === "crouch") ? 0.50 : 0.85);
                 const onResolvedFinal = (s.rawY - finalSupportY <= 1.55) && (s.rawY - finalSupportY >= -0.75);
                 let finalFloorY = onResolvedFinal ? finalSupportY : Math.max(finalSupportY, s.rawY - stancePelvisOffset);
                 if (finalFloorY < finalTerrainH) finalFloorY = finalTerrainH;
+
+                // Share resolved floorY & stance with hud3d.js for this frame (eliminates duplicate 3D triangle raycasts in HUD!)
+                p._hudCachedFrameId = (typeof renderer3d !== "undefined" && renderer3d && renderer3d._renderFrameStamp != null)
+                    ? renderer3d._renderFrameStamp
+                    : this._cullFrameId;
+                p._hudCachedFloorY = finalFloorY;
+                p._hudCachedStance = s.stance;
 
                 s.finalX = finalX;
                 s.finalZ = finalZ;
                 s.finalFloorY = finalFloorY;
                 s.camDist = Math.hypot(finalX - (this._cullCamMapX || 0), (finalFloorY + 1.0) - (this._cullCamMapY || 0), finalZ - (this._cullCamMapZ || 0));
                 s.effDist = s.camDist / (this._cullZoomScale || 1.0);
-                // Zoom-aware Model LOD: keep full animated modular soldier up to 140m effective distance (and full detail when zoomed in!)
-                s.useLowPolyLod = (!s.isSelected && !s.isFpvPlayer && s.effDist > 140.0);
+                // Zoom-aware Model LOD: full animated modular soldier up to 115m effective distance (zooming with V restores full detail!)
+                s.useLowPolyLod = (!s.isSelected && !s.isFpvPlayer && s.effDist > 115.0);
                 s.preEvalRes = null;
 
                 if (!s.useLowPolyLod && animatorBatch) {
@@ -2388,6 +2466,7 @@ class Entities3dRenderer extends Initializable {
             for (const fobId in AllFobs) {
                 const fob = AllFobs[fobId];
                 if (!fob || fob.X == null || isNaN(fob.X)) continue;
+                if (typeof window !== "undefined" && window.RTS_ACTIVE && window.rtsFog && !window.rtsFog.isEntityVisibleToPlayer(fob)) continue;
 
                 let posX = fob.X;
                 let posZ = fob.Z;
@@ -2731,8 +2810,9 @@ class Entities3dRenderer extends Initializable {
             }
         }
 
-        // 4. Building / house occlusion (cached per entity for 110ms, checks both chest & head so window/parapet peeks stay visible!)
-        if (distSq > 400.0 && typeof buildingHeightmap !== "undefined" && buildingHeightmap && buildingHeightmap.initialized && typeof buildingHeightmap.hasBuildingLOS === "function") {
+        // 4. Building / house occlusion (skip in steep overhead / Top-Down views where almost no soldier is wall-occluded)
+        const isSteepOverhead = (typeof renderer3d !== "undefined" && renderer3d && (renderer3d.isTopDown || (renderer3d.cameraPitch != null && renderer3d.cameraPitch < -48.0)));
+        if (!isSteepOverhead && distSq > 400.0 && typeof buildingHeightmap !== "undefined" && buildingHeightmap && buildingHeightmap.initialized && typeof buildingHeightmap.hasBuildingLOS === "function") {
             const nowMs = this._cullNowMs || 0;
             const c = ent._bldgOccCache;
             const needRefresh = !c ||
@@ -3591,7 +3671,13 @@ class Entities3dRenderer extends Initializable {
         const layers = this.resolveModularSoldierLayers(player, stance, isDead);
         if (!layers) return false;
 
-        const hiPri = !!layers.isPredictive;
+        const isCowInfantry = !!(typeof window !== "undefined" && window._cowMode && window.cowMode);
+        if (isCowInfantry) {
+            layers.bodyKey = "cow_infantry";
+            layers.kitKey = null; // Keep real weapons in front hooves, hide human vest/helmet
+        }
+
+        const hiPri = !!layers.isPredictive || isCowInfantry;
         const bodyMesh = this.modularMeshCache[layers.bodyKey];
         if (!bodyMesh) {
             this.fetchModularMeshAsync(layers.bodyKey, hiPri);
@@ -3652,8 +3738,11 @@ class Entities3dRenderer extends Initializable {
 
         // Layer 1: Skinned Soldier Body / Uniform / Face / Map Camo — matte cloth/skin (ZERO waxy shine!)
         if (gl && this.uMaterialSpec !== null) gl.uniform1f(this.uMaterialSpec, 0.0);
-        const bodyGlTex = wantTex ? this._getOrLoadModularTex(layers.bodyTex, layers.bodyWrap) : null;
-        this.renderSkinnedMesh(bodyMesh, boneSlot, modelMatrix, viewMatrix, projectionMatrix, teamCol, isSelected, allowTex, allowXray, skipColorPass, bodyGlTex);
+        const bodyGlTex = isCowInfantry
+            ? window.cowMode.getCowGlTexture(gl, player.id)
+            : (wantTex ? this._getOrLoadModularTex(layers.bodyTex, layers.bodyWrap) : null);
+        const bodyCol = (isCowInfantry && bodyGlTex) ? window.cowMode.getCowTint(player.id) : teamCol;
+        this.renderSkinnedMesh(bodyMesh, boneSlot, modelMatrix, viewMatrix, projectionMatrix, bodyCol, isSelected, isCowInfantry ? true : allowTex, allowXray, skipColorPass, bodyGlTex);
 
         // Layer 2: Skinned Kit Gear (Helmet / Vest / Backpack) — keep up to 85m effective distance (and when zoomed in!)
         if (layers.kitKey && (isHero || sEffDist < 85.0)) {
@@ -3716,7 +3805,7 @@ class Entities3dRenderer extends Initializable {
 
         if (skipColorPass) return;
 
-        const wantTex = allowTexture && (typeof options_FactionTextures !== "undefined" ? options_FactionTextures : false);
+        const wantTex = allowTexture && ((typeof window !== "undefined" && window._cowMode && overrideGlTexture) || (typeof options_FactionTextures !== "undefined" ? options_FactionTextures : false));
         const boundTex = wantTex ? overrideGlTexture : null;
 
         gl.useProgram(this.program);
@@ -3957,7 +4046,7 @@ class Entities3dRenderer extends Initializable {
         const gl = renderer3d.gl;
         if (!gl || !gpuMesh) return;
 
-        const wantTex = allowTexture && (typeof options_FactionTextures !== "undefined" ? options_FactionTextures : false);
+        const wantTex = allowTexture && ((typeof window !== "undefined" && window._cowMode && overrideGlTexture) || (typeof options_FactionTextures !== "undefined" ? options_FactionTextures : false));
         if (wantTex && !overrideGlTexture && gpuMesh.modelKey && !gpuMesh.texReady) {
             this.fetchModelTexAsync(gpuMesh.modelKey);
         }
@@ -4328,6 +4417,11 @@ class Entities3dRenderer extends Initializable {
             mat4.rotateY(modelMat, modelMat, -(w.rotDeg * Math.PI / 180.0));
             if (Math.abs(w.pitchRad) > 0.005) mat4.rotateX(modelMat, modelMat, w.pitchRad);
             if (Math.abs(w.rollRad) > 0.005) mat4.rotateZ(modelMat, modelMat, w.rollRad);
+
+            if (typeof window !== "undefined" && window._cowMode && window.cowMode &&
+                window.cowMode.renderCowWreck(this, w, modelMat, viewMatrix, projectionMatrix)) {
+                continue;
+            }
 
             if (wMesh) {
                 const wTex = this._requestWreckTexture(w.tex);

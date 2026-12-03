@@ -1940,7 +1940,17 @@ function getVehicleEyePos(v) {
         : { opticOffset: 1.7 };
     const opticOffset = prof.opticOffset;
 
-    const rot = typeof v.getRotation === "function" ? v.getRotation() : (v.rotation || 0);
+    let rot = typeof v.getRotation === "function" ? v.getRotation() : (v.rotation || 0);
+    // If vehicle has a live Gunner (slot 1), orient the 3D tactical cone/lasers along the Gunner's live turret aim!
+    if (v.Passengers && typeof v.Passengers.forEach === "function" && typeof AllPlayers !== "undefined") {
+        v.Passengers.forEach((pid) => {
+            const p = AllPlayers[pid];
+            if (p && p.isAlive && p.vehicleSlot === 1) {
+                const gRot = (typeof p.getRotation === "function") ? p.getRotation() : p.rotation;
+                if (gRot != null && !isNaN(gRot)) rot = gRot;
+            }
+        });
+    }
     return { x: vx, y: vy + opticOffset, z: vz, rot: rot };
 }
 
@@ -2072,6 +2082,11 @@ function getVehicleEyePos(v) {
                 this.add3DSoftTerrainRing(h.x, h.z, radius, 0.72, Math.min(radius * 0.25, 4.5), 0.92, 0.34, 0.24, fadeAlpha, 36);
                 this.add3DDashedTerrainRing(h.x, h.z, 2.8, 0.48, 0.94, 0.76, 0.28, Math.min(0.92, h.fade), 4, 0);
             }
+        }
+
+        // 7d. AlcatraZ RTS 3D Ground Tactical Visuals (Paths, Selection Rings, Main/FOB/Flag Rings)
+        if (typeof window !== "undefined" && window.RTS_ACTIVE && window.rtsEngine && typeof window.rtsEngine.emit3DGroundVisuals === "function") {
+            window.rtsEngine.emit3DGroundVisuals(this);
         }
 
         const totalTriCount = this.triVertexCount;

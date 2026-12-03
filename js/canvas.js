@@ -22,6 +22,9 @@ const Style_HealthBarRed = "red"
 
 function interpolate(Start, End)
 {
+	if (typeof window !== "undefined" && window.RTS_ACTIVE) {
+		return isNaN(End) ? Start : End;
+	}
 	if (typeof options_Interpolation !== "undefined" && !options_Interpolation) {
 		return isNaN(End) ? Start : End;
 	}
@@ -33,6 +36,9 @@ function interpolate(Start, End)
 
 function extrapolate(Start, End, extra)
 {
+	if (typeof window !== "undefined" && window.RTS_ACTIVE) {
+		return isNaN(End) ? Start : End;
+	}
 	if (typeof options_Interpolation !== "undefined" && !options_Interpolation) {
 		return isNaN(End) ? Start : End;
 	}
@@ -43,6 +49,9 @@ function extrapolate(Start, End, extra)
 
 function interpolateAngle(Start, End)
 {
+	if (typeof window !== "undefined" && window.RTS_ACTIVE) {
+		return isNaN(End) ? Start : End;
+	}
 	if (typeof options_Interpolation !== "undefined" && !options_Interpolation) {
 		return isNaN(End) ? Start : End;
 	}
@@ -58,6 +67,9 @@ function interpolateAngle(Start, End)
 // Vehicles still use the linear interpolateAngle for realistic turret inertia.
 function interpolateAngleFast(Start, End)
 {
+	if (typeof window !== "undefined" && window.RTS_ACTIVE) {
+		return isNaN(End) ? Start : End;
+	}
 	if (typeof options_Interpolation !== "undefined" && !options_Interpolation) {
 		return isNaN(End) ? Start : End;
 	}
@@ -437,14 +449,19 @@ function drawPlayer(index)
 		switch (p.vehicleSlot)
 		{
 			case 0:
+			{
+				// Driver always faces the vehicle's live hull heading (p.rotation stays frozen at pre-entry foot angle in PR demos!)
+				const vehObj = (typeof AllVehicles !== "undefined" && AllVehicles[p.vehicleid]) ? AllVehicles[p.vehicleid] : null;
+				const drvRot = (vehObj && typeof vehObj.getRotation === "function") ? vehObj.getRotation() : (vehObj ? (vehObj.rotation || rot) : rot);
 				setTeamSquadColor(p.team, 0)
 				if (p.vehicleid == SelectedVehicle)
-					drawFieldOfView(x, y, 1 * CameraZoom, driverFOVSize_selected * CameraZoom, rot, driverFOVArc_selected)
+					drawFieldOfView(x, y, 1 * CameraZoom, driverFOVSize_selected * CameraZoom, drvRot, driverFOVArc_selected)
 				else
-					drawFieldOfView(x, y, 1 * CameraZoom, driverFOVSize * CameraZoom, rot, driverFOVArc)
+					drawFieldOfView(x, y, 1 * CameraZoom, driverFOVSize * CameraZoom, drvRot, driverFOVArc)
 				break
+			}
 			case 1:
-				if (!gunnerRotationSupported) // TODO for demos before 1.4.21. remove for version 4
+				if (typeof gunnerRotationSupported !== "undefined" && !gunnerRotationSupported && (p.rotation == null || isNaN(p.rotation)))
 					break
 					
 				setTeamSquadColor(p.team, 0)

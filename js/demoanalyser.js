@@ -91,6 +91,13 @@ function getEntitySpeedKmh(entity) {
 		}
 
 		if (dt >= 0.08 && !isNaN(distM)) {
+			// Guard against repeated calls within the same tick (e.g. clicking the vehicle repeatedly while paused!)
+			const evalKey = `${typeof Tick_Current !== "undefined" ? Tick_Current : 0}|${newest.time}`;
+			if (entity._speedEvalKey === evalKey && entity.ns_smoothedSpeedKmh != null && !isNaN(entity.ns_smoothedSpeedKmh)) {
+				return entity.ns_smoothedSpeedKmh;
+			}
+			entity._speedEvalKey = evalKey;
+
 			let rawSpeedKmh = (distM / dt) * 3.6;
 
 			// Human sprint physical cap (max 28 km/h on foot with kit)
@@ -780,7 +787,25 @@ function drawDemoAnalyserOverlay() {
 		try { drawSpottedIndicators(); } catch (e) { console.error("Error in drawSpottedIndicators:", e); }
 	}
 
-	if (SelectedPlayer == SELECTED_NOTHING) return;
+	if (SelectedPlayer == SELECTED_NOTHING) {
+		// Also draw 2D LOS vision cone / lasers when a Vehicle is selected directly!
+		if (typeof SelectedVehicle !== "undefined" && SelectedVehicle != SELECTED_NOTHING && typeof AllVehicles !== "undefined") {
+			const v = AllVehicles[SelectedVehicle];
+			if (v && v.X != null && !isNaN(v.X)) {
+				let targetCrew = null;
+				if (v.Passengers && typeof v.Passengers.forEach === "function") {
+					v.Passengers.forEach((pid) => {
+						const c = AllPlayers[pid];
+						if (!c || !c.isAlive) return;
+						if (c.vehicleSlot === 1) targetCrew = c;
+						else if (!targetCrew && c.vehicleSlot === 0) targetCrew = c;
+					});
+				}
+				if (targetCrew && options_DrawVisionCone) drawVisionCone(targetCrew);
+			}
+		}
+		return;
+	}
 
 	const p = AllPlayers[SelectedPlayer];
 	if (p == null || p.isJoining || p.ns_lastX == null || isNaN(p.ns_lastX) || !p.isAlive) return;
@@ -960,6 +985,12 @@ function drawBVRLaser(p) {
 
 function updateAllPlayersFocusTracking() {
 	if (typeof Tick_Current === 'undefined' || typeof AllPlayers === 'undefined') return;
+	// Skip live O(N^2) tracking when analyserPreloader already computed full-match sessionFocusList!
+	if (typeof analyserPreloader !== "undefined" && analyserPreloader && Array.isArray(analyserPreloader.sessionFocusList) && analyserPreloader.sessionFocusList.length > 0) {
+		return;
+	}
+	if (window._lastFocusTrackTick === Tick_Current) return;
+	window._lastFocusTrackTick = Tick_Current;
 	const dt = typeof DemoTimePerTick !== 'undefined' && DemoTimePerTick > 0 ? DemoTimePerTick : 0.04;
 
 	for (const pid in AllPlayers) {

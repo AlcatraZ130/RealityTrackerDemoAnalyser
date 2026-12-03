@@ -405,7 +405,7 @@ function selection_UpdateInformationBox()
 		if (!v) return;
 
 		if (typeof vehicleTable_Update === "function") {
-			vehicleTable_Update(SelectedVehicle);
+			vehicleTable_Update(SelectedVehicle, true);
 		}
 
 		var node = vehicleTables[SelectedVehicle];

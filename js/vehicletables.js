@@ -1,5 +1,7 @@
 "use strict;"
 
+var _vehDialogOpen = false;
+var _vehTablesDirty = new Set();
 
 $(() => $("#vehiclesContainer").dialog(
 {
@@ -10,7 +12,22 @@ $(() => $("#vehiclesContainer").dialog(
 	minWidth: 320,
 	maxWidth: 630,
 	autoOpen: false,
-	title: "Active Vehicles (C)"
+	title: "Active Vehicles (C)",
+	open: function () {
+		_vehDialogOpen = true;
+		if (_vehTablesDirty.size > 0) {
+			const toFlush = Array.from(_vehTablesDirty);
+			_vehTablesDirty.clear();
+			for (let k = 0; k < toFlush.length; k++) {
+				if (toFlush[k] in vehicleTables && toFlush[k] in AllVehicles) {
+					vehicleTable_Update(toFlush[k], true);
+				}
+			}
+		}
+	},
+	close: function () {
+		_vehDialogOpen = false;
+	}
 }))
 
 var vehicleTables = {}
@@ -54,15 +71,22 @@ function vehicleTable_Create(id)
 	vehicleTable_WriteOne(id)
 }
 
-// Update a single vehicle's table (refresh player list)
-function vehicleTable_Update(i)
+// Update a single vehicle's table (refresh player list, deferred when dialog is closed)
+function vehicleTable_Update(i, force)
 {
 	var t = vehicleTables[i]
 	var v = AllVehicles[i]
-	if (isVehicleContainer(i))
+	if (!t || !v || isVehicleContainer(i))
 		return
+	const isSelectedVeh = (typeof SelectedVehicle !== "undefined" && SelectedVehicle != SELECTED_NOTHING && i == SelectedVehicle);
+	if (!force && !_vehDialogOpen && !isSelectedVeh) {
+		_vehTablesDirty.add(i);
+		return;
+	}
 
-	$(vehicleTables[i]).find("tr:gt(0)").remove() //remove all rows (except the header)
+	while (t.rows.length > 1) {
+		t.deleteRow(t.rows.length - 1);
+	}
 
 	var healthcell = t.insertRow(1).insertCell(0);
 	healthcell.innerHTML = v.health + "/" + v.maxHealth;
