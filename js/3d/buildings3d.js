@@ -474,7 +474,22 @@ class Building3dRenderer extends Initializable {
             uniform mat4 uLightSpaceMatrix;
             uniform sampler2DShadow uShadowMap;
             uniform int uUseShadows;
+            uniform mat4 uBakedLightSpaceMatrix;
+            uniform sampler2DShadow uBakedShadowMap;
+            uniform int uUseBakedShadows;
+            uniform mat4 uNearBakedLightSpaceMatrix;
+            uniform sampler2DShadow uNearBakedShadowMap;
+            uniform int uUseNearBakedShadows;
+            uniform sampler2D uMapSkyAoTex;
+            uniform int uUseMapSkyAo;
+            uniform float uMapSkyAoHalfMap;
+            uniform float uMapSkyAoMinY;
+            uniform float uMapSkyAoMaxY;
             uniform int uUseVertexAO;
+            uniform int uRtsFogActive;
+            uniform sampler2D uRtsFogTex;
+            uniform float uRtsFogHalfMap;
+            uniform int uRtsFogWhite;
 
             layout(location = 0) out vec4 fragColor;
 
@@ -492,6 +507,48 @@ ${shadowBody}
                 return mix(1.0, s, edgeFade);
             }
 
+            float sampleBakedBldgShadow(vec3 worldPos, vec3 norm, float ndotl, bool isFoliage) {
+                // Only called on sun-facing surfaces (ndotl > 0.02): clean slope-scaled bias -> zero roof acne & zero wall light-leak!
+                float farVis = 1.0;
+                if (uUseBakedShadows == 1) {
+                    float nOff = isFoliage ? 0.10 : mix(0.16, 0.03, ndotl);
+                    vec4 ls = uBakedLightSpaceMatrix * vec4(worldPos + norm * nOff, 1.0);
+                    vec3 proj = (ls.xyz / ls.w) * 0.5 + 0.5;
+                    if (proj.x > 0.002 && proj.x < 0.998 && proj.y > 0.002 && proj.y < 0.998 && proj.z > 0.0 && proj.z < 1.0) {
+                        float zRef = proj.z - (isFoliage ? 0.00050 : mix(0.00075, 0.00022, ndotl));
+                        if (!isFoliage) {
+                            farVis = texture(uBakedShadowMap, vec3(proj.xy, zRef));
+                        } else {
+                            float r = 0.75 / 4096.0;
+                            farVis = texture(uBakedShadowMap, vec3(proj.xy, zRef)) * 0.50
+                                   + texture(uBakedShadowMap, vec3(proj.xy + vec2( r,  r), zRef)) * 0.25
+                                   + texture(uBakedShadowMap, vec3(proj.xy + vec2(-r, -r), zRef)) * 0.25;
+                        }
+                    }
+                }
+                if (uUseNearBakedShadows == 1) {
+                    float nOffN = isFoliage ? 0.06 : mix(0.07, 0.015, ndotl);
+                    vec4 nls = uNearBakedLightSpaceMatrix * vec4(worldPos + norm * nOffN, 1.0);
+                    vec3 nproj = (nls.xyz / nls.w) * 0.5 + 0.5;
+                    if (nproj.x > 0.003 && nproj.x < 0.997 && nproj.y > 0.003 && nproj.y < 0.997 && nproj.z > 0.0 && nproj.z < 1.0) {
+                        float edge = min(min(nproj.x, 1.0 - nproj.x), min(nproj.y, 1.0 - nproj.y));
+                        float blend = smoothstep(0.0, 0.14, edge);
+                        float nzRef = nproj.z - (isFoliage ? 0.00035 : mix(0.00045, 0.00014, ndotl));
+                        float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+                        float ca = cos(ang), sa = sin(ang);
+                        mat2 rot = mat2(ca, -sa, sa, ca);
+                        const float nRad = 1.25 / 4096.0;
+                        float ns = texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2( 0.85,  0.30)) * nRad, nzRef))
+                                 + texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2(-0.82,  0.36)) * nRad, nzRef))
+                                 + texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2( 0.30, -0.84)) * nRad, nzRef))
+                                 + texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2(-0.34, -0.80)) * nRad, nzRef));
+                        ns *= 0.25;
+                        return mix(farVis, ns, blend);
+                    }
+                }
+                return farVis;
+            }
+
             void main(void) {
 ${lodFadeBlock}
                 vec3 albedo;
@@ -505,40 +562,84 @@ ${lodFadeBlock}
                 }
 
                 highp vec3 norm = normalize(vNormal);
-                if (!gl_FrontFacing) norm = -norm;
+                // Note: texEntry world matrix negates Z (det = -1), so outward-facing opaque building faces
+                // have gl_FrontFacing == false while vNormal is ALREADY outward-facing! Never invert opaque normals;
+                // only double-sided alpha-cutout foliage cards flip when viewed from their reverse side.
+                ${withAlphaDiscard ? "if (gl_FrontFacing) norm = -norm;" : ""}
 
                 highp vec3 sunDir = normalize(uSunDir);
                 highp float rawNdotL = max(dot(norm, sunDir), 0.0);
-                // PR RealityShaders Half-Lambert (RDirectXTK_GetHalfNL)
+                bool isFoliage = (uPassMode == 2);
+                // Real Lambert on buildings (back-facing walls NEVER receive sun light or shadow-acne leaks!);
+                // soft Half-Lambert translucency only on foliage/trees.
                 highp float halfNL = dot(norm, sunDir) * 0.5 + 0.5;
-                highp float sunDiff = halfNL * halfNL;
-                highp float shadowVis = 1.0;
-                if (uUseShadows == 1 && rawNdotL > 0.001) {
-                    shadowVis = sampleBldgShadow(vWorldPos, norm, rawNdotL);
-                    sunDiff *= mix(0.16, 1.0, shadowVis);
+                highp float sunDiff = isFoliage ? (halfNL * halfNL) : rawNdotL;
+
+                highp float shadowVis = (isFoliage || rawNdotL > 0.02) ? 1.0 : 0.0;
+                if ((uUseBakedShadows == 1 || uUseNearBakedShadows == 1) && (isFoliage || rawNdotL > 0.02)) {
+                    highp float bakedVis = sampleBakedBldgShadow(vWorldPos, norm, rawNdotL, isFoliage);
+                    shadowVis = isFoliage ? mix(0.45, 1.0, bakedVis) : bakedVis;
+                }
+                highp float mapSkyAoVal = 1.0;
+                if (uUseMapSkyAo == 1) {
+                    vec2 aouv = (vec2(vWorldPos.x, vWorldPos.z) + uMapSkyAoHalfMap) / (uMapSkyAoHalfMap * 2.0);
+                    vec3 aoSample = texture(uMapSkyAoTex, clamp(aouv, 0.001, 0.999)).rgb;
+                    float terrainH = mix(uMapSkyAoMinY, uMapSkyAoMaxY, aoSample.r);
+                    float terrainSunVis = smoothstep(terrainH - 1.5, terrainH + 1.5, vWorldPos.y);
+                    shadowVis = min(shadowVis, terrainSunVis);
+                    mapSkyAoVal = aoSample.g;
+                }
+                if (uUseShadows == 1 && rawNdotL > 0.02) {
+                    highp float dynVis = sampleBldgShadow(vWorldPos, norm, rawNdotL);
+                    shadowVis = min(shadowVis, dynVis);
+                }
+                if (uUseBakedShadows == 1 || uUseNearBakedShadows == 1 || uUseShadows == 1 || uUseMapSkyAo == 1) {
+                    sunDiff *= shadowVis;
                 }
 
                 highp vec3 skyDir = normalize(vec3(-sunDir.x, 0.65, -sunDir.z));
                 highp float skyDiff = max(dot(norm, skyDir), 0.0);
 
                 highp float skyFactor = clamp(norm.y * 0.5 + 0.5, 0.0, 1.0);
-                highp float ambient = 0.32 + (0.15 * skyDiff) + (0.14 * skyFactor);
-                if (uUseVertexAO == 1 && vVertexAO > 0.002) {
-                    ambient *= mix(0.28, 1.0, vVertexAO);
+                highp float ambient = 0.36 + (0.16 * skyDiff) + (0.14 * skyFactor);
+                if (uUseBakedShadows == 1 || uUseNearBakedShadows == 1) {
+                    ambient *= mix(0.86, 1.0, shadowVis);
                 }
-                highp float lighting = ambient + (0.50 * sunDiff);
+                if (uUseMapSkyAo == 1) {
+                    ambient *= mix(0.62, 1.0, mapSkyAoVal);
+                }
+                if (uUseVertexAO == 1 && vVertexAO > 0.002) {
+                    // Match SSAO distance fade (140..290m) so AO has a consistent distance limit in both modes
+                    highp float aoDist = length(uCameraPos - vWorldPos);
+                    highp float aoFade = 1.0 - smoothstep(140.0, 290.0, aoDist);
+                    ambient *= mix(1.0, mix(0.28, 1.0, vVertexAO), aoFade);
+                }
+                highp float lighting = ambient + (0.52 * sunDiff);
                 highp vec3 finalCol = albedo * lighting;
 
                 if (uUsePrReflections == 1 && uPassMode != 2) {
-                    // Buildings/concrete/brick/roofs are predominantly matte: keep subtle grazing highlight only (no waxy sheen!)
-                    highp vec3 V = normalize(uCameraPos - vWorldPos);
-                    highp vec3 H = normalize(sunDir + V);
-                    highp float luma = dot(albedo, vec3(0.299, 0.587, 0.114));
-                    highp float spec = pow(max(dot(norm, H), 0.0), 42.0) * rawNdotL * shadowVis * smoothstep(0.22, 0.72, luma);
-                    highp float fres = pow(1.0 - max(dot(norm, V), 0.0), 4.5);
-                    finalCol += vec3(1.0, 0.96, 0.90) * (spec * 0.045);
-                    finalCol += vec3(0.62, 0.72, 0.84) * (fres * 0.022 * skyFactor);
-                    finalCol = clamp(finalCol, 0.0, 1.0);
+                    // Fade specular reflections out on distant LOD2/3/4 chunks to eliminate bright distant LOD pop!
+                    highp vec3 toCam = uCameraPos - vWorldPos;
+                    highp float camDist = length(toCam);
+                    highp float specFade = smoothstep(240.0, 130.0, camDist);
+                    if (specFade > 0.01) {
+                        highp vec3 V = toCam / max(camDist, 1e-4);
+                        highp vec3 H = normalize(sunDir + V);
+                        highp float luma = dot(albedo, vec3(0.299, 0.587, 0.114));
+                        highp float spec = pow(max(dot(norm, H), 0.0), 42.0) * rawNdotL * shadowVis * smoothstep(0.22, 0.72, luma);
+                        highp float fres = pow(1.0 - max(dot(norm, V), 0.0), 4.5);
+                        finalCol += vec3(1.0, 0.96, 0.90) * (spec * 0.045 * specFade);
+                        finalCol += vec3(0.62, 0.72, 0.84) * (fres * 0.022 * skyFactor * specFade);
+                        finalCol = clamp(finalCol, 0.0, 1.0);
+                    }
+                }
+
+                if (uRtsFogActive == 1) {
+                    vec2 fuv = (vec2(vWorldPos.x, -vWorldPos.z) + uRtsFogHalfMap) / (uRtsFogHalfMap * 2.0);
+                    float vis = texture(uRtsFogTex, clamp(fuv, 0.0, 1.0)).r;
+                    vec3 fogTint = (uRtsFogWhite == 1) ? vec3(0.86, 0.90, 0.94) : vec3(0.03, 0.04, 0.06);
+                    float fogAmt = (1.0 - vis) * ((uRtsFogWhite == 1) ? 0.46 : 0.62);
+                    finalCol = mix(finalCol, fogTint, fogAmt);
                 }
 
                 fragColor = vec4(finalCol, 1.0);
@@ -598,6 +699,11 @@ ${lodFadeBlock}
                 ` : ""}
                 vWorldPos = worldPos;
                 gl_Position = uProjectionMatrix * uViewMatrix * vec4(worldPos, 1.0);
+                if (instCol.a > 0.5) {
+                    // Deterministic sub-centimeter depth tie-breaker ONLY for structures (NOT trees) to eliminate coplanar Z-fighting
+                    float zTie = (float(instId & 31) - 15.5) * 1.6e-6;
+                    gl_Position.z += zTie * gl_Position.w;
+                }
 
                 vec3 wn = vec3(
                     dot(row0.xyz, aVertexNormal),
@@ -646,7 +752,22 @@ ${lodFadeBlock}
             uLightSpaceMatrix: gl.getUniformLocation(prog, 'uLightSpaceMatrix'),
             uShadowMap: gl.getUniformLocation(prog, 'uShadowMap'),
             uUseShadows: gl.getUniformLocation(prog, 'uUseShadows'),
-            uUseVertexAO: gl.getUniformLocation(prog, 'uUseVertexAO')
+            uBakedLightSpaceMatrix: gl.getUniformLocation(prog, 'uBakedLightSpaceMatrix'),
+            uBakedShadowMap: gl.getUniformLocation(prog, 'uBakedShadowMap'),
+            uUseBakedShadows: gl.getUniformLocation(prog, 'uUseBakedShadows'),
+            uNearBakedLightSpaceMatrix: gl.getUniformLocation(prog, 'uNearBakedLightSpaceMatrix'),
+            uNearBakedShadowMap: gl.getUniformLocation(prog, 'uNearBakedShadowMap'),
+            uUseNearBakedShadows: gl.getUniformLocation(prog, 'uUseNearBakedShadows'),
+            uMapSkyAoTex: gl.getUniformLocation(prog, 'uMapSkyAoTex'),
+            uUseMapSkyAo: gl.getUniformLocation(prog, 'uUseMapSkyAo'),
+            uMapSkyAoHalfMap: gl.getUniformLocation(prog, 'uMapSkyAoHalfMap'),
+            uMapSkyAoMinY: gl.getUniformLocation(prog, 'uMapSkyAoMinY'),
+            uMapSkyAoMaxY: gl.getUniformLocation(prog, 'uMapSkyAoMaxY'),
+            uUseVertexAO: gl.getUniformLocation(prog, 'uUseVertexAO'),
+            uRtsFogActive: gl.getUniformLocation(prog, 'uRtsFogActive'),
+            uRtsFogTex: gl.getUniformLocation(prog, 'uRtsFogTex'),
+            uRtsFogHalfMap: gl.getUniformLocation(prog, 'uRtsFogHalfMap'),
+            uRtsFogWhite: gl.getUniformLocation(prog, 'uRtsFogWhite')
         };
     }
 
@@ -716,7 +837,22 @@ ${lodFadeBlock}
             uLightSpaceMatrix: gl.getUniformLocation(prog, 'uLightSpaceMatrix'),
             uShadowMap: gl.getUniformLocation(prog, 'uShadowMap'),
             uUseShadows: gl.getUniformLocation(prog, 'uUseShadows'),
-            uUseVertexAO: gl.getUniformLocation(prog, 'uUseVertexAO')
+            uBakedLightSpaceMatrix: gl.getUniformLocation(prog, 'uBakedLightSpaceMatrix'),
+            uBakedShadowMap: gl.getUniformLocation(prog, 'uBakedShadowMap'),
+            uUseBakedShadows: gl.getUniformLocation(prog, 'uUseBakedShadows'),
+            uNearBakedLightSpaceMatrix: gl.getUniformLocation(prog, 'uNearBakedLightSpaceMatrix'),
+            uNearBakedShadowMap: gl.getUniformLocation(prog, 'uNearBakedShadowMap'),
+            uUseNearBakedShadows: gl.getUniformLocation(prog, 'uUseNearBakedShadows'),
+            uMapSkyAoTex: gl.getUniformLocation(prog, 'uMapSkyAoTex'),
+            uUseMapSkyAo: gl.getUniformLocation(prog, 'uUseMapSkyAo'),
+            uMapSkyAoHalfMap: gl.getUniformLocation(prog, 'uMapSkyAoHalfMap'),
+            uMapSkyAoMinY: gl.getUniformLocation(prog, 'uMapSkyAoMinY'),
+            uMapSkyAoMaxY: gl.getUniformLocation(prog, 'uMapSkyAoMaxY'),
+            uUseVertexAO: gl.getUniformLocation(prog, 'uUseVertexAO'),
+            uRtsFogActive: gl.getUniformLocation(prog, 'uRtsFogActive'),
+            uRtsFogTex: gl.getUniformLocation(prog, 'uRtsFogTex'),
+            uRtsFogHalfMap: gl.getUniformLocation(prog, 'uRtsFogHalfMap'),
+            uRtsFogWhite: gl.getUniformLocation(prog, 'uRtsFogWhite')
         };
     }
 
@@ -868,6 +1004,21 @@ ${lodFadeBlock}
             uniform mat4 uLightSpaceMatrix;
             uniform sampler2DShadow uShadowMap;
             uniform int uUseShadows;
+            uniform mat4 uBakedLightSpaceMatrix;
+            uniform sampler2DShadow uBakedShadowMap;
+            uniform int uUseBakedShadows;
+            uniform mat4 uNearBakedLightSpaceMatrix;
+            uniform sampler2DShadow uNearBakedShadowMap;
+            uniform int uUseNearBakedShadows;
+            uniform sampler2D uMapSkyAoTex;
+            uniform int uUseMapSkyAo;
+            uniform float uMapSkyAoHalfMap;
+            uniform float uMapSkyAoMinY;
+            uniform float uMapSkyAoMaxY;
+            uniform int uRtsFogActive;
+            uniform sampler2D uRtsFogTex;
+            uniform float uRtsFogHalfMap;
+            uniform int uRtsFogWhite;
 
             out vec4 fragColor;
 
@@ -884,24 +1035,14 @@ ${lodFadeBlock}
                 float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
                 float ca = cos(ang), sa = sin(ang);
                 mat2 rot = mat2(ca, -sa, sa, ca);
-                const float rad = 1.65 / 2048.0;
-                const vec2 POISSON[9] = vec2[9](
-                    vec2( 0.000,  0.000),
-                    vec2( 0.52989,  0.21538),
-                    vec2(-0.460,  0.340),
-                    vec2( 0.180, -0.580),
-                    vec2(-0.290, -0.490),
-                    vec2( 0.89604, -0.35385),
-                    vec2(-0.850, -0.220),
-                    vec2( 0.340,  0.880),
-                    vec2(-0.41562,  0.84698)
-                );
-                float s = 0.0;
-                for (int i = 0; i < 9; i++) {
-                    vec2 off = (rot * POISSON[i]) * rad;
-                    s += texture(uShadowMap, vec3(proj.xy + off, zRef));
-                }
-                s *= (1.0 / 9.0);
+                // Fast 5-tap rotated Poisson PCF (matches textured mode cost for low-end GPU speed)
+                const float rad = 1.55 / 2048.0;
+                float s = texture(uShadowMap, vec3(proj.xy, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.85,  0.32)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.82,  0.38)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.28, -0.86)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.34, -0.80)) * rad, zRef));
+                s *= 0.2;
                 return mix(1.0, s, edgeFade);
             }
 
@@ -912,25 +1053,87 @@ ${lodFadeBlock}
                 highp vec3 sunDir = normalize(uSunDir);
                 highp float rawNdotL = max(dot(norm, sunDir), 0.0);
                 // PR RealityShaders Half-Lambert (RDirectXTK_GetHalfNL)
+                bool isTreeCol = (vColor.a >= 0.75);
                 highp float halfNL = dot(norm, sunDir) * 0.5 + 0.5;
-                highp float sunDiff = halfNL * halfNL;
-                if (uUseShadows == 1 && rawNdotL > 0.001) {
+                highp float sunDiff = isTreeCol ? (halfNL * halfNL) : rawNdotL;
+                highp float shadowVis = (isTreeCol || rawNdotL > 0.02) ? 1.0 : 0.0;
+                if ((uUseBakedShadows == 1 || uUseNearBakedShadows == 1) && (isTreeCol || rawNdotL > 0.02)) {
+                    float farVis = 1.0;
+                    if (uUseBakedShadows == 1) {
+                        float nOff = isTreeCol ? 0.10 : mix(0.16, 0.03, rawNdotL);
+                        vec4 bls = uBakedLightSpaceMatrix * vec4(vWorldPos + norm * nOff, 1.0);
+                        vec3 bproj = (bls.xyz / bls.w) * 0.5 + 0.5;
+                        if (bproj.x > 0.002 && bproj.x < 0.998 && bproj.y > 0.002 && bproj.y < 0.998 && bproj.z > 0.0 && bproj.z < 1.0) {
+                            float bzRef = bproj.z - (isTreeCol ? 0.00050 : mix(0.00075, 0.00022, rawNdotL));
+                            farVis = texture(uBakedShadowMap, vec3(bproj.xy, bzRef));
+                        }
+                    }
+                    float bs = farVis;
+                    if (uUseNearBakedShadows == 1) {
+                        float nOffN = isTreeCol ? 0.06 : mix(0.07, 0.015, rawNdotL);
+                        vec4 nls = uNearBakedLightSpaceMatrix * vec4(vWorldPos + norm * nOffN, 1.0);
+                        vec3 nproj = (nls.xyz / nls.w) * 0.5 + 0.5;
+                        if (nproj.x > 0.003 && nproj.x < 0.997 && nproj.y > 0.003 && nproj.y < 0.997 && nproj.z > 0.0 && nproj.z < 1.0) {
+                            float edge = min(min(nproj.x, 1.0 - nproj.x), min(nproj.y, 1.0 - nproj.y));
+                            float blend = smoothstep(0.0, 0.14, edge);
+                            float nzRef = nproj.z - (isTreeCol ? 0.00035 : mix(0.00045, 0.00014, rawNdotL));
+                            float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+                            float ca = cos(ang), sa = sin(ang);
+                            mat2 rot = mat2(ca, -sa, sa, ca);
+                            const float nRad = 1.25 / 4096.0;
+                            float ns = texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2( 0.85,  0.30)) * nRad, nzRef))
+                                     + texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2(-0.82,  0.36)) * nRad, nzRef))
+                                     + texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2( 0.30, -0.84)) * nRad, nzRef))
+                                     + texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2(-0.34, -0.80)) * nRad, nzRef));
+                            ns *= 0.25;
+                            bs = mix(farVis, ns, blend);
+                        }
+                    }
+                    shadowVis = isTreeCol ? mix(0.45, 1.0, bs) : bs;
+                }
+                highp float mapSkyAoVal = 1.0;
+                if (uUseMapSkyAo == 1) {
+                    vec2 aouv = (vec2(vWorldPos.x, vWorldPos.z) + uMapSkyAoHalfMap) / (uMapSkyAoHalfMap * 2.0);
+                    vec3 aoSample = texture(uMapSkyAoTex, clamp(aouv, 0.001, 0.999)).rgb;
+                    float terrainH = mix(uMapSkyAoMinY, uMapSkyAoMaxY, aoSample.r);
+                    float terrainSunVis = smoothstep(terrainH - 1.5, terrainH + 1.5, vWorldPos.y);
+                    shadowVis = min(shadowVis, terrainSunVis);
+                    mapSkyAoVal = aoSample.g;
+                }
+                if (uUseShadows == 1 && rawNdotL > 0.02) {
                     float sh = sampleSolidShadow(vWorldPos, norm, rawNdotL);
-                    sunDiff *= mix(0.18, 1.0, sh);
+                    shadowVis = min(shadowVis, sh);
+                }
+                if (uUseBakedShadows == 1 || uUseNearBakedShadows == 1 || uUseShadows == 1 || uUseMapSkyAo == 1) {
+                    sunDiff *= shadowVis;
                 }
 
                 highp vec3 skyDir = normalize(vec3(-sunDir.x, 0.65, -sunDir.z));
                 highp float skyDiff = max(dot(norm, skyDir), 0.0);
 
                 highp float skyFactor = clamp(norm.y * 0.5 + 0.5, 0.0, 1.0);
-                highp float lighting = 0.22 + (0.48 * sunDiff) + (0.15 * skyDiff) + (0.15 * skyFactor);
+                highp float overhangAo = 1.0 - clamp((-norm.y - 0.18) * 1.25, 0.0, 1.0) * 0.28;
+                highp float ambSolid = (0.34 + (0.16 * skyDiff) + (0.14 * skyFactor)) * overhangAo * ((uUseBakedShadows == 1 || uUseNearBakedShadows == 1) ? mix(0.84, 1.0, shadowVis) : 1.0);
+                if (uUseMapSkyAo == 1) {
+                    ambSolid *= mix(0.44, 1.0, mapSkyAoVal);
+                }
+                highp float lighting = ambSolid + (0.52 * sunDiff);
 
                 highp vec3 baseCol = vColor.rgb;
                 if (vColor.a < 0.75) {
                     baseCol = (uUseStructureColors == 1) ? vColor.rgb : vec3(0.0, 0.898, 1.0);
                 }
 
-                fragColor = vec4(baseCol * lighting, 1.0);
+                highp vec3 solidOut = baseCol * lighting;
+                if (uRtsFogActive == 1) {
+                    vec2 fuv = (vec2(vWorldPos.x, -vWorldPos.z) + uRtsFogHalfMap) / (uRtsFogHalfMap * 2.0);
+                    float vis = texture(uRtsFogTex, clamp(fuv, 0.0, 1.0)).r;
+                    vec3 fogTint = (uRtsFogWhite == 1) ? vec3(0.86, 0.90, 0.94) : vec3(0.03, 0.04, 0.06);
+                    float fogAmt = (1.0 - vis) * ((uRtsFogWhite == 1) ? 0.46 : 0.62);
+                    solidOut = mix(solidOut, fogTint, fogAmt);
+                }
+
+                fragColor = vec4(solidOut, 1.0);
             }
         `;
 
@@ -959,6 +1162,21 @@ ${lodFadeBlock}
         this.uLightSpaceMatrix = gl.getUniformLocation(prog, 'uLightSpaceMatrix');
         this.uShadowMap = gl.getUniformLocation(prog, 'uShadowMap');
         this.uUseShadows = gl.getUniformLocation(prog, 'uUseShadows');
+        this.uBakedLightSpaceMatrix = gl.getUniformLocation(prog, 'uBakedLightSpaceMatrix');
+        this.uBakedShadowMap = gl.getUniformLocation(prog, 'uBakedShadowMap');
+        this.uUseBakedShadows = gl.getUniformLocation(prog, 'uUseBakedShadows');
+        this.uNearBakedLightSpaceMatrix = gl.getUniformLocation(prog, 'uNearBakedLightSpaceMatrix');
+        this.uNearBakedShadowMap = gl.getUniformLocation(prog, 'uNearBakedShadowMap');
+        this.uUseNearBakedShadows = gl.getUniformLocation(prog, 'uUseNearBakedShadows');
+        this.uMapSkyAoTex = gl.getUniformLocation(prog, 'uMapSkyAoTex');
+        this.uUseMapSkyAo = gl.getUniformLocation(prog, 'uUseMapSkyAo');
+        this.uMapSkyAoHalfMap = gl.getUniformLocation(prog, 'uMapSkyAoHalfMap');
+        this.uMapSkyAoMinY = gl.getUniformLocation(prog, 'uMapSkyAoMinY');
+        this.uMapSkyAoMaxY = gl.getUniformLocation(prog, 'uMapSkyAoMaxY');
+        this.uRtsFogActive = gl.getUniformLocation(prog, 'uRtsFogActive');
+        this.uRtsFogTex = gl.getUniformLocation(prog, 'uRtsFogTex');
+        this.uRtsFogHalfMap = gl.getUniformLocation(prog, 'uRtsFogHalfMap');
+        this.uRtsFogWhite = gl.getUniformLocation(prog, 'uRtsFogWhite');
 
         const bushVsSource = `#version 300 es
             in vec3 aVertexPosition;
@@ -1002,17 +1220,22 @@ ${lodFadeBlock}
             uniform highp vec3 uFogOrigin;
             uniform highp vec4 uFogRange;
             uniform highp float uFogAlphaFloor;
+            uniform highp vec2 uBushFadeRange;
 
             out highp vec4 fragColor;
 
             void main(void) {
-                highp float fogVis = 1.0;
+                highp float camDist = length(vWorldPos - uCameraPos);
+                highp float distFade = smoothstep(uBushFadeRange.y, uBushFadeRange.x, camDist);
+                if (distFade <= 0.004) discard;
+
+                highp float fogVis = distFade;
                 if (uUseFog == 1) {
                     highp float fogDist = length(vWorldPos - uFogOrigin);
                     highp vec2 fv = fogDist * uFogRange.xy + uFogRange.zw;
                     highp float closeF = max(fv.y, uFogAlphaFloor);
                     highp float fx = max(fv.x, 0.0);
-                    fogVis = smoothstep(0.0, 1.0, closeF - fx * fx * fx);
+                    fogVis *= smoothstep(0.0, 1.0, closeF - fx * fx * fx);
                     if (fogVis <= 0.0040949) discard;
                 }
 
@@ -1075,6 +1298,7 @@ ${lodFadeBlock}
         this.bFogOrigin = gl.getUniformLocation(bushProg, 'uFogOrigin');
         this.bFogRange = gl.getUniformLocation(bushProg, 'uFogRange');
         this.bFogAlphaFloor = gl.getUniformLocation(bushProg, 'uFogAlphaFloor');
+        this.bBushFadeRange = gl.getUniformLocation(bushProg, 'uBushFadeRange');
 
         // Separate zero-discard Early-Z opaque program from LOD-fade opaque program
         this.texOpaqueProgram = this._compileInstancedTexProgram(gl, false, false, false);
@@ -1092,9 +1316,28 @@ ${lodFadeBlock}
 
     _disposeChunkList(gl, list) {
         if (!list) return;
+        const delVao = new Set();
+        const delBuf = new Set();
+        const dropVao = (v) => { if (v && !delVao.has(v)) { delVao.add(v); gl.deleteVertexArray(v); } };
+        const dropBuf = (b) => { if (b && !delBuf.has(b)) { delBuf.add(b); gl.deleteBuffer(b); } };
         for (let c = 0; c < list.length; c++) {
-            if (list[c].vertexBuffer) gl.deleteBuffer(list[c].vertexBuffer);
-            if (list[c].indexBuffer) gl.deleteBuffer(list[c].indexBuffer);
+            const ch = list[c];
+            if (!ch) continue;
+            dropVao(ch.vao);
+            dropBuf(ch.vertexBuffer);
+            dropBuf(ch.indexBuffer);
+            dropVao(ch.lod1Vao);
+            dropBuf(ch.lod1VertexBuffer);
+            dropBuf(ch.lod1IndexBuffer);
+            if (ch.lodBuffers) {
+                for (let l = 0; l < ch.lodBuffers.length; l++) {
+                    const lb = ch.lodBuffers[l];
+                    if (!lb) continue;
+                    dropVao(lb.vao);
+                    dropBuf(lb.vertexBuffer);
+                    dropBuf(lb.indexBuffer);
+                }
+            }
         }
         list.length = 0;
     }
@@ -1714,7 +1957,68 @@ ${lodFadeBlock}
         console.log(`%c[Building3dRenderer v7.0] GPU Instanced Package ready for ${mapKey} (profiles=${profileSig}) | Templates: ${texEntry.templateList.length} | Instances: ${numInstances.toLocaleString()} | StaticChunks(256m): ${texEntry.staticChunks ? texEntry.staticChunks.length : 0} | Unmatched Fallback: ${unmatchedTotal}`, 'color: #76ff03; font-weight: bold;');
     }
 
+    _filterLodRawOpIndicesByArea(lr, minAreaM2, fallbackSrc = null) {
+        const opSrc = fallbackSrc || lr.opIdx;
+        if (!opSrc || opSrc.length <= 24) return opSrc || new Uint32Array(0);
+        const pos = lr.pos;
+        const minCrossSq = (minAreaM2 * 2.0) * (minAreaM2 * 2.0);
+        const kept = [];
+        for (let j = 0; j < opSrc.length; j += 3) {
+            const a = opSrc[j] * 3, b = opSrc[j + 1] * 3, c = opSrc[j + 2] * 3;
+            const e1x = pos[b] - pos[a], e1y = pos[b + 1] - pos[a + 1], e1z = pos[b + 2] - pos[a + 2];
+            const e2x = pos[c] - pos[a], e2y = pos[c + 1] - pos[a + 1], e2z = pos[c + 2] - pos[a + 2];
+            const cx = e1y * e2z - e1z * e2y;
+            const cy = e1z * e2x - e1x * e2z;
+            const cz = e1x * e2y - e1y * e2x;
+            if (cx * cx + cy * cy + cz * cz >= minCrossSq) {
+                kept.push(opSrc[j], opSrc[j + 1], opSrc[j + 2]);
+            }
+        }
+        // If threshold stripped too many faces of a medium building, keep the largest ~40% faces so LOD4 stays strictly smaller than LOD3
+        if (kept.length < 12) {
+            const nTri = Math.floor(opSrc.length / 3);
+            if (nTri <= 8) return opSrc;
+            const ranked = new Array(nTri);
+            for (let t = 0; t < nTri; t++) {
+                const j = t * 3;
+                const a = opSrc[j] * 3, b = opSrc[j + 1] * 3, c = opSrc[j + 2] * 3;
+                const e1x = pos[b] - pos[a], e1y = pos[b + 1] - pos[a + 1], e1z = pos[b + 2] - pos[a + 2];
+                const e2x = pos[c] - pos[a], e2y = pos[c + 1] - pos[a + 1], e2z = pos[c + 2] - pos[a + 2];
+                const cx = e1y * e2z - e1z * e2y;
+                const cy = e1z * e2x - e1x * e2z;
+                const cz = e1x * e2y - e1y * e2x;
+                ranked[t] = { j, areaSq: cx * cx + cy * cy + cz * cz };
+            }
+            ranked.sort((u, v) => v.areaSq - u.areaSq);
+            const keepN = Math.max(4, Math.floor(nTri * 0.42));
+            const out = new Uint32Array(keepN * 3);
+            for (let t = 0; t < keepN; t++) {
+                const j = ranked[t].j;
+                out[t * 3] = opSrc[j];
+                out[t * 3 + 1] = opSrc[j + 1];
+                out[t * 3 + 2] = opSrc[j + 2];
+            }
+            return out;
+        }
+        return new Uint32Array(kept);
+    }
+
     _buildStaticChunksForTexEntry(gl, texEntry, superCellMap, instDataBuf, instTmpl, cells) {
+        // Precompute UV-preserving LOD3 (>=0.45 m2 faces) & LOD4 (>=1.80 m2 faces) index slices once per structure template
+        for (let t = 0; t < texEntry.templateList.length; t++) {
+            const tmpl = texEntry.templateList[t];
+            if (!tmpl || tmpl.cat !== 0 || !tmpl.lod2Raw) continue;
+            const lr = tmpl.lod2Raw;
+            if (!lr.lod3OpIdx) {
+                lr.lod3OpIdx = this._filterLodRawOpIndicesByArea(lr, 0.45);
+            }
+            if (!lr.lod4OpIdx) {
+                lr.lod4OpIdx = (tmpl.r < 3.0 && !tmpl.isLinear)
+                    ? new Uint32Array(0)
+                    : this._filterLodRawOpIndicesByArea(lr, 1.80, lr.lod3OpIdx);
+            }
+        }
+
         const eligibleSC = [];
         const superCellChunkIdx = new Map();
         let totalChunkVerts = 0;
@@ -1724,10 +2028,19 @@ ${lodFadeBlock}
             if (!sc.hasAllLod2Raw || sc.structList.length === 0 || sc.vertTotal === 0 || (sc.opTotal + sc.alTotal) === 0) {
                 continue;
             }
+            let l3Total = 0;
+            let l4Total = 0;
+            for (let k = 0; k < sc.structList.length; k++) {
+                const lr = texEntry.templateList[instTmpl[sc.structList[k]]].lod2Raw;
+                l3Total += lr.lod3OpIdx ? lr.lod3OpIdx.length : lr.opIdx.length;
+                l4Total += lr.lod4OpIdx ? lr.lod4OpIdx.length : 0;
+            }
+            sc.lod3Total = l3Total;
+            sc.lod4Total = l4Total;
             superCellChunkIdx.set(sc.scKey, eligibleSC.length);
             eligibleSC.push(sc);
             totalChunkVerts += sc.vertTotal;
-            totalChunkIndices += sc.opTotal + sc.alTotal;
+            totalChunkIndices += sc.opTotal + sc.alTotal + l3Total + l4Total;
         }
 
         if (totalChunkVerts === 0 || totalChunkIndices === 0 || totalChunkVerts * 36 > 250 * 1024 * 1024) {
@@ -1755,6 +2068,8 @@ ${lodFadeBlock}
             const cellOpStart = runningIdxOffset;
             let scOpCursor = cellOpStart;
             let scAlCursor = cellOpStart + sc.opTotal;
+            let scL3Cursor = scAlCursor + sc.alTotal;
+            let scL4Cursor = scL3Cursor + sc.lod3Total;
 
             for (let k = 0; k < sc.structList.length; k++) {
                 const idx = sc.structList[k];
@@ -1768,6 +2083,11 @@ ${lodFadeBlock}
                 const tintB = Math.max(0, Math.min(255, Math.round(instDataBuf[baseF + 14] * 255))) & 255;
                 const tintA = instDataBuf[baseF + 15] > 0.5 ? 255 : 0;
                 const tintPack = (tintR | (tintG << 8) | (tintB << 16) | (tintA << 24)) >>> 0;
+
+                // Microscopic deterministic per-instance world-space tie-breaker (+/-3mm) prevents coplanar Z-fighting on overlapping walls/hescos
+                const tieX = ((idx & 7) - 3.5) * 0.0008;
+                const tieY = (((idx >> 3) & 7) - 3.5) * 0.0008;
+                const tieZ = (((idx >> 6) & 7) - 3.5) * 0.0008;
 
                 const vBase = runningVertOffset;
                 const nV = lr.nVerts;
@@ -1783,9 +2103,9 @@ ${lodFadeBlock}
                     const dstByte = (vBase + v) * 36;
                     const dstU32 = dstByte >> 2;
 
-                    chunkF32[dstU32]     = r00 * lx + r01 * ly + r02 * lz + r03;
-                    chunkF32[dstU32 + 1] = r10 * lx + r11 * ly + r12 * lz + r13;
-                    chunkF32[dstU32 + 2] = r20 * lx + r21 * ly + r22 * lz + r23;
+                    chunkF32[dstU32]     = r00 * lx + r01 * ly + r02 * lz + r03 + tieX;
+                    chunkF32[dstU32 + 1] = r10 * lx + r11 * ly + r12 * lz + r13 + tieY;
+                    chunkF32[dstU32 + 2] = r20 * lx + r21 * ly + r22 * lz + r23 + tieZ;
 
                     let nx = r00 * lnx + r01 * lny + r02 * lnz;
                     let ny = r10 * lnx + r11 * lny + r12 * lnz;
@@ -1817,6 +2137,16 @@ ${lodFadeBlock}
                 for (let j = 0; j < alSrc.length; j++) {
                     chunkIdxArr[scAlCursor++] = vBase + alSrc[j];
                 }
+                const l3Src = lr.lod3OpIdx || opSrc;
+                for (let j = 0; j < l3Src.length; j++) {
+                    chunkIdxArr[scL3Cursor++] = vBase + l3Src[j];
+                }
+                const l4Src = lr.lod4OpIdx;
+                if (l4Src) {
+                    for (let j = 0; j < l4Src.length; j++) {
+                        chunkIdxArr[scL4Cursor++] = vBase + l4Src[j];
+                    }
+                }
                 runningVertOffset += nV;
             }
 
@@ -1828,10 +2158,14 @@ ${lodFadeBlock}
                 opCount: sc.opTotal,
                 alOffsetBytes: (cellOpStart + sc.opTotal) * 4,
                 alCount: sc.alTotal,
+                lod3OffsetBytes: (cellOpStart + sc.opTotal + sc.alTotal) * 4,
+                lod3Count: sc.lod3Total,
+                lod4OffsetBytes: (cellOpStart + sc.opTotal + sc.alTotal + sc.lod3Total) * 4,
+                lod4Count: sc.lod4Total,
                 wasChunkMode: false,
                 activeMode: 0
             });
-            runningIdxOffset += sc.opTotal + sc.alTotal;
+            runningIdxOffset += sc.opTotal + sc.alTotal + sc.lod3Total + sc.lod4Total;
         }
 
         const chunkVao = gl.createVertexArray();
@@ -1912,6 +2246,48 @@ ${lodFadeBlock}
             outPlanes[p + 2] *= invLen;
             outPlanes[p + 3] *= invLen;
         }
+    }
+
+    _extractPlanesFromVP(vpMat, outPlanes) {
+        const m0 = vpMat[0], m1 = vpMat[1], m2 = vpMat[2], m3 = vpMat[3];
+        const m4 = vpMat[4], m5 = vpMat[5], m6 = vpMat[6], m7 = vpMat[7];
+        const m8 = vpMat[8], m9 = vpMat[9], m10 = vpMat[10], m11 = vpMat[11];
+        const m12 = vpMat[12], m13 = vpMat[13], m14 = vpMat[14], m15 = vpMat[15];
+
+        outPlanes[0]  = m3 + m0; outPlanes[1]  = m7 + m4; outPlanes[2]  = m11 + m8;  outPlanes[3]  = m15 + m12;
+        outPlanes[4]  = m3 - m0; outPlanes[5]  = m7 - m4; outPlanes[6]  = m11 - m8;  outPlanes[7]  = m15 - m12;
+        outPlanes[8]  = m3 + m1; outPlanes[9]  = m7 + m5; outPlanes[10] = m11 + m9;  outPlanes[11] = m15 + m13;
+        outPlanes[12] = m3 - m1; outPlanes[13] = m7 - m5; outPlanes[14] = m11 - m9;  outPlanes[15] = m15 - m13;
+        outPlanes[16] = m3 + m2; outPlanes[17] = m7 + m6; outPlanes[18] = m11 + m10; outPlanes[19] = m15 + m14;
+        outPlanes[20] = m3 - m2; outPlanes[21] = m7 - m6; outPlanes[22] = m11 - m10; outPlanes[23] = m15 - m14;
+
+        for (let p = 0; p < 24; p += 4) {
+            const invLen = 1.0 / (Math.hypot(outPlanes[p], outPlanes[p + 1], outPlanes[p + 2]) || 1.0);
+            outPlanes[p]     *= invLen;
+            outPlanes[p + 1] *= invLen;
+            outPlanes[p + 2] *= invLen;
+            outPlanes[p + 3] *= invLen;
+        }
+    }
+
+    _isChunkAabbVisible(chunk, planes, fogActive, fox, foy, foz, fogDistSq) {
+        if (chunk.minX === undefined) return true;
+        if (planes) {
+            for (let p = 0; p < 24; p += 4) {
+                const a = planes[p], b = planes[p + 1], cc = planes[p + 2], d = planes[p + 3];
+                const px = (a >= 0.0) ? chunk.maxX : chunk.minX;
+                const py = (b >= 0.0) ? chunk.maxY : chunk.minY;
+                const pz = (cc >= 0.0) ? chunk.maxZ : chunk.minZ;
+                if (a * px + b * py + cc * pz + d < 0.0) return false;
+            }
+        }
+        if (fogActive) {
+            const fdx = Math.max(0.0, Math.max(chunk.minX - fox, fox - chunk.maxX));
+            const fdy = Math.max(0.0, Math.max(chunk.minY - foy, foy - chunk.maxY));
+            const fdz = Math.max(0.0, Math.max(chunk.minZ - foz, foz - chunk.maxZ));
+            if (fdx * fdx + fdy * fdy + fdz * fdz > fogDistSq) return false;
+        }
+        return true;
     }
 
     _updateVisibleTexBatches(texEntry, projMat, viewMat) {
@@ -2031,24 +2407,43 @@ ${lodFadeBlock}
                 }
 
                 const cThresh = (chunk.wasChunkMode ? 0.037 : 0.032) * rScale;
+                const cThreshLod3 = 0.019 * rScale;
+                const cThreshLod4 = 0.0095 * rScale;
                 if (cRatio < cThresh) {
                     chunk.wasChunkMode = true;
                     chunk.activeMode = 2;
-                    if (chunk.opCount > 0) {
+                    // Smooth 3-tier static chunk pyramid (LOD2 -> LOD3 area-filtered opaque -> LOD4 horizon silhouette)
+                    if (cRatio < cThreshLod4 && chunk.lod4Count > 0) {
                         chunkOpaqueBatches.push({
-                            indexOffsetBytes: chunk.opOffsetBytes,
-                            indexCount: chunk.opCount,
+                            indexOffsetBytes: chunk.lod4OffsetBytes,
+                            indexCount: chunk.lod4Count,
                             minX: chunk.minX, maxX: chunk.maxX,
                             minZ: chunk.minZ, maxZ: chunk.maxZ
                         });
-                    }
-                    if (chunk.alCount > 0) {
-                        chunkAlphaBatches.push({
-                            indexOffsetBytes: chunk.alOffsetBytes,
-                            indexCount: chunk.alCount,
+                    } else if (cRatio < cThreshLod3 && chunk.lod3Count > 0) {
+                        chunkOpaqueBatches.push({
+                            indexOffsetBytes: chunk.lod3OffsetBytes,
+                            indexCount: chunk.lod3Count,
                             minX: chunk.minX, maxX: chunk.maxX,
                             minZ: chunk.minZ, maxZ: chunk.maxZ
                         });
+                    } else {
+                        if (chunk.opCount > 0) {
+                            chunkOpaqueBatches.push({
+                                indexOffsetBytes: chunk.opOffsetBytes,
+                                indexCount: chunk.opCount,
+                                minX: chunk.minX, maxX: chunk.maxX,
+                                minZ: chunk.minZ, maxZ: chunk.maxZ
+                            });
+                        }
+                        if (chunk.alCount > 0) {
+                            chunkAlphaBatches.push({
+                                indexOffsetBytes: chunk.alOffsetBytes,
+                                indexCount: chunk.alCount,
+                                minX: chunk.minX, maxX: chunk.maxX,
+                                minZ: chunk.minZ, maxZ: chunk.maxZ
+                            });
+                        }
                     }
                 } else {
                     chunk.wasChunkMode = false;
@@ -2323,7 +2718,167 @@ ${lodFadeBlock}
         texEntry.lastVisCount = visCount;
     }
 
-    _buildSolidChunksForSubset(gl, obbs, subsetIndices, isTreeSubset) {
+    _createSolidChunkVao(gl, vb, ib, posLoc, normLoc, colLoc) {
+        if (posLoc < 0 || normLoc < 0 || colLoc < 0) return null;
+        const vao = gl.createVertexArray();
+        const stride = 10 * 4;
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+        gl.enableVertexAttribArray(posLoc);
+        gl.vertexAttribPointer(posLoc, 3, gl.FLOAT, false, stride, 0);
+        gl.enableVertexAttribArray(normLoc);
+        gl.vertexAttribPointer(normLoc, 3, gl.FLOAT, false, stride, 3 * 4);
+        gl.enableVertexAttribArray(colLoc);
+        gl.vertexAttribPointer(colLoc, 4, gl.FLOAT, false, stride, 6 * 4);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+        gl.bindVertexArray(null);
+        return vao;
+    }
+
+    _computeVertexDataAabb(vd, floatCount) {
+        let minX = Infinity, minY = Infinity, minZ = Infinity;
+        let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+        for (let k = 0; k < floatCount; k += 10) {
+            const x = vd[k], y = vd[k + 1], z = vd[k + 2];
+            if (x < minX) minX = x; if (x > maxX) maxX = x;
+            if (y < minY) minY = y; if (y > maxY) maxY = y;
+            if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+        }
+        if (!Number.isFinite(minX)) {
+            return { minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0 };
+        }
+        return { minX, minY, minZ, maxX, maxY, maxZ };
+    }
+
+    /**
+     * Shape-preserving 3D spatial vertex-averaging decimator for untextured building/tree LODs.
+     * Computes exact cluster centroids instead of grid corners so sloped bunker walls, roofs & arches
+     * keep their true 3D silhouette across LOD1 / LOD2 / LOD3 without ever turning into flat wedges.
+     */
+    _decimateSolidMesh3d(name, rawMesh, gridSize) {
+        if (!rawMesh || !rawMesh.i || !rawMesh.v) return rawMesh;
+        if (gridSize <= 0.01) return rawMesh;
+        if (!this._solidLodMeshCache) this._solidLodMeshCache = new Map();
+        const cacheKey = `${name}|${gridSize.toFixed(2)}`;
+        if (this._solidLodMeshCache.has(cacheKey)) return this._solidLodMeshCache.get(cacheKey);
+
+        const rawTris = Math.floor(rawMesh.i.length / 3);
+        if (rawTris <= 20) {
+            this._solidLodMeshCache.set(cacheKey, rawMesh);
+            return rawMesh;
+        }
+
+        const runCluster = (gs) => {
+            const v = rawMesh.v;
+            const idx = rawMesh.i;
+            const nV = Math.floor(v.length / 3);
+            const nTris = Math.floor(idx.length / 3);
+            const invG = 1.0 / gs;
+
+            const gridMap = new Map();
+            const remap = new Uint32Array(nV);
+            const sumX = [];
+            const sumY = [];
+            const sumZ = [];
+            const counts = [];
+
+            for (let i = 0; i < nV; i++) {
+                const x = v[i * 3], y = v[i * 3 + 1], z = v[i * 3 + 2];
+                const gx = Math.round(x * invG);
+                const gy = Math.round(y * invG);
+                const gz = Math.round(z * invG);
+                const key = `${gx}_${gy}_${gz}`;
+                let cid = gridMap.get(key);
+                if (cid === undefined) {
+                    cid = counts.length;
+                    gridMap.set(key, cid);
+                    sumX.push(x); sumY.push(y); sumZ.push(z); counts.push(1);
+                } else {
+                    sumX[cid] += x; sumY[cid] += y; sumZ[cid] += z; counts[cid]++;
+                }
+                remap[i] = cid;
+            }
+
+            const nC = counts.length;
+            const newV = new Float32Array(nC * 3);
+            for (let c = 0; c < nC; c++) {
+                const invC = 1.0 / counts[c];
+                newV[c * 3]     = sumX[c] * invC;
+                newV[c * 3 + 1] = sumY[c] * invC;
+                newV[c * 3 + 2] = sumZ[c] * invC;
+            }
+
+            const newIdx = [];
+            const seenTris = new Set();
+            const minAreaSq = (gs * gs * 0.06) * (gs * gs * 0.06);
+            for (let t = 0; t < nTris; t++) {
+                const i0 = remap[idx[t * 3]];
+                const i1 = remap[idx[t * 3 + 1]];
+                const i2 = remap[idx[t * 3 + 2]];
+                if (i0 === i1 || i1 === i2 || i2 === i0) continue;
+
+                // Canonicalize undirected triangle key to avoid coplanar overlapping duplicates
+                let a = i0, b = i1, c = i2;
+                if (a > b) { const tmp = a; a = b; b = tmp; }
+                if (b > c) { const tmp = b; b = c; c = tmp; }
+                if (a > b) { const tmp = a; a = b; b = tmp; }
+                const tk = `${a}_${b}_${c}`;
+                if (seenTris.has(tk)) continue;
+                seenTris.add(tk);
+
+                // Drop sub-pixel interior slivers while keeping all major outer walls & roof panels
+                const p0 = i0 * 3, p1 = i1 * 3, p2 = i2 * 3;
+                const e1x = newV[p1] - newV[p0], e1y = newV[p1 + 1] - newV[p0 + 1], e1z = newV[p1 + 2] - newV[p0 + 2];
+                const e2x = newV[p2] - newV[p0], e2y = newV[p2 + 1] - newV[p0 + 1], e2z = newV[p2 + 2] - newV[p0 + 2];
+                const cx = e1y * e2z - e1z * e2y;
+                const cy = e1z * e2x - e1x * e2z;
+                const cz = e1x * e2y - e1y * e2x;
+                if ((cx * cx + cy * cy + cz * cz) * 0.25 < minAreaSq) continue;
+
+                newIdx.push(i0, i1, i2);
+            }
+            return { v: newV, i: new Uint32Array(newIdx), b: rawMesh.b };
+        };
+
+        let curG = gridSize;
+        let dec = runCluster(curG);
+        // Step down gridSize smoothly if a medium building collapsed below 4 triangles (never revert all the way to dense rawMesh!)
+        while (dec.i.length < 12 && curG > 0.35) {
+            curG *= 0.5;
+            dec = runCluster(curG);
+        }
+        const out = (dec.i.length >= 12 && dec.i.length < rawMesh.i.length * 0.90) ? dec : rawMesh;
+        this._solidLodMeshCache.set(cacheKey, out);
+        return out;
+    }
+
+    _buildSolidChunksForSubset(gl, obbs, subsetIndices, isTreeSubset, decimateGridSize = 0.0) {
+        if (!subsetIndices || subsetIndices.length === 0) return [];
+        // Partition into 256m x 256m spatial cells so frustum, fog & shadow culling skip offscreen geometry
+        const CELL_SIZE = 256.0;
+        const cellMap = new Map();
+        for (let i = 0; i < subsetIndices.length; i++) {
+            const idx = subsetIndices[i];
+            const obb = obbs[idx];
+            const cx = Math.floor((obb.x || 0) / CELL_SIZE);
+            const cz = Math.floor((obb.z || 0) / CELL_SIZE);
+            const key = `${cx},${cz}`;
+            let bucket = cellMap.get(key);
+            if (!bucket) {
+                bucket = [];
+                cellMap.set(key, bucket);
+            }
+            bucket.push(idx);
+        }
+
+        const outChunks = [];
+        for (const cellIndices of cellMap.values()) {
+            this._appendSolidChunksForCell(gl, obbs, cellIndices, isTreeSubset, decimateGridSize, outChunks);
+        }
+        return outChunks;
+    }
+
+    _appendSolidChunksForCell(gl, obbs, subsetIndices, isTreeSubset, decimateGridSize, outChunks) {
         const MAX_CHUNK_INDICES = 1500000;
         const MAX_TREE_POLY_PTS = 8;
 
@@ -2332,16 +2887,30 @@ ${lodFadeBlock}
         const subIdxCounts = new Uint32Array(subLen);
         const subPtCounts = new Uint16Array(subLen);
         const subMeshes = new Array(subLen);
+        let cellHasMesh3d = false;
 
         for (let s = 0; s < subLen; s++) {
             const i = subsetIndices[s];
             const obb = obbs[i];
             if (obb.mesh3d && obb.mesh3d.i && obb.mesh3d.i.length > 0) {
-                const cMesh = isTreeSubset ? this._getClusteredMesh(obb.name, obb.mesh3d) : obb.mesh3d;
+                let cMesh = isTreeSubset ? this._getClusteredMesh(obb.name, obb.mesh3d) : obb.mesh3d;
+                if (decimateGridSize > 0.01) {
+                    // For coarse far LOD3 (>3m grid), skip tiny micro-props (<2.2m span) that are sub-pixel at >650m
+                    const mb = obb.mesh3d.b;
+                    const span = mb ? Math.max(Math.abs(mb[3] - mb[0]), Math.abs(mb[4] - mb[1]), Math.abs(mb[5] - mb[2])) : Math.max(obb.width || 4, obb.length || 4, obb.height || 4);
+                    if (decimateGridSize >= 3.0 && !isTreeSubset && span < 2.2) {
+                        subMeshes[s] = null;
+                        subVertCounts[s] = 0;
+                        subIdxCounts[s] = 0;
+                        continue;
+                    }
+                    cMesh = this._decimateSolidMesh3d(obb.name || "mesh", cMesh, decimateGridSize);
+                }
                 subMeshes[s] = cMesh;
                 const tc = Math.floor(cMesh.i.length / 3);
                 subVertCounts[s] = tc * 3;
                 subIdxCounts[s] = tc * 3;
+                cellHasMesh3d = true;
                 continue;
             }
             const rawFp = obb.customPolygon || (typeof buildingHeightmap !== "undefined" ? buildingHeightmap._getFootprint(obb.name) : null);
@@ -2353,7 +2922,6 @@ ${lodFadeBlock}
             subIdxCounts[s] = n * 6 + Math.max(0, n - 2) * 3;
         }
 
-        const outChunks = [];
         let start = 0;
         while (start < subLen) {
             let solidIndices = 0;
@@ -2386,6 +2954,7 @@ ${lodFadeBlock}
                 const structCol = (!isTree && !obb.isCustom) ? this._resolveStructurePaletteColor(obb) : null;
 
                 const cMesh = subMeshes[s];
+                if (subIdxCounts[s] === 0) continue;
                 if (cMesh && cMesh.i && cMesh.i.length > 0) {
                     const verts = cMesh.v;
                     const mIdx = cMesh.i;
@@ -2570,6 +3139,7 @@ ${lodFadeBlock}
             const usedVD = (vp < VD.length) ? VD.subarray(0, vp) : VD;
             const usedID = (ip < ID.length) ? ID.subarray(0, ip) : ID;
             if (usedID.length > 0) {
+                const aabb = this._computeVertexDataAabb(usedVD, vp);
                 const vb = gl.createBuffer();
                 gl.bindBuffer(gl.ARRAY_BUFFER, vb);
                 gl.bufferData(gl.ARRAY_BUFFER, usedVD, gl.STATIC_DRAW);
@@ -2578,77 +3148,147 @@ ${lodFadeBlock}
                 gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
                 gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, usedID, gl.STATIC_DRAW);
 
+                const vao = this._createSolidChunkVao(gl, vb, ib, this.aVertexPosition, this.aVertexNormal, this.aVertexColor);
+                const vertCount = Math.floor(vp / 10);
+
+                // Build 4-level shape-preserving 3D mesh LOD pyramid (LOD0 -> LOD1 -> LOD2 -> LOD3)
+                const lod0Rec = { vertexBuffer: vb, indexBuffer: ib, vao, indexCount: ip };
+                const lodBuffers = [lod0Rec];
+                let lod1VertexBuffer = null, lod1IndexBuffer = null, lod1Vao = null, lod1IndexCount = 0;
+
+                if (decimateGridSize <= 0.01 && cellHasMesh3d && vertCount > 240) {
+                    // Progressive 4-tier 3D mesh LOD ladder: LOD0 (exact) -> LOD1 (fine) -> LOD2 (medium) -> LOD3 (far silhouette)
+                    const gridLevels = isTreeSubset ? [0.75, 1.75, 3.40] : [0.45, 1.15, 2.50];
+                    const sliceIndices = (start === 0 && end === subLen) ? subsetIndices : subsetIndices.slice(start, end);
+                    let prevIdxCount = ip;
+                    for (let lv = 0; lv < gridLevels.length; lv++) {
+                        const tmpList = [];
+                        this._appendSolidChunksForCell(gl, obbs, sliceIndices, isTreeSubset, gridLevels[lv], tmpList);
+                        if (tmpList.length === 1 && tmpList[0].indexCount > 0 && tmpList[0].indexCount < prevIdxCount * 0.92) {
+                            const rec = {
+                                vertexBuffer: tmpList[0].vertexBuffer,
+                                indexBuffer: tmpList[0].indexBuffer,
+                                vao: tmpList[0].vao,
+                                indexCount: tmpList[0].indexCount
+                            };
+                            lodBuffers.push(rec);
+                            prevIdxCount = rec.indexCount;
+                            if (lv === 0 || lod1IndexCount === 0) {
+                                lod1VertexBuffer = rec.vertexBuffer;
+                                lod1IndexBuffer = rec.indexBuffer;
+                                lod1Vao = rec.vao;
+                                lod1IndexCount = rec.indexCount;
+                            }
+                        } else {
+                            this._disposeChunkList(gl, tmpList);
+                            lodBuffers.push(lodBuffers[lodBuffers.length - 1]);
+                        }
+                    }
+                }
+
                 outChunks.push({
                     vertexBuffer: vb,
                     indexBuffer: ib,
+                    vao,
                     indexCount: ip,
-                    vertCount: Math.floor(vp / 10)
+                    vertCount,
+                    minX: aabb.minX, minY: aabb.minY, minZ: aabb.minZ,
+                    maxX: aabb.maxX, maxY: aabb.maxY, maxZ: aabb.maxZ,
+                    lodBuffers,
+                    lod1VertexBuffer,
+                    lod1IndexBuffer,
+                    lod1Vao,
+                    lod1IndexCount
                 });
             }
             start = end;
         }
-        return outChunks;
     }
 
     _buildVolumetricBushChunks(gl, obbs, bushIndicesList) {
         if (!gl || !bushIndicesList || bushIndicesList.length === 0) return [];
         const MAX_CHUNK_INDICES = 1500000;
+        const CELL_SIZE = 256.0;
         const lobeVerts = _FV_UNIT_SPHEROID.vertCount;
         const lobeIdxs = _FV_UNIT_SPHEROID.idxCount;
 
-        const bushVolEntries = new Array(bushIndicesList.length);
+        // Partition volumetric bushes into 256m x 256m spatial cells for frustum + distance culling
+        const cellMap = new Map();
         for (let i = 0; i < bushIndicesList.length; i++) {
-            const obb = obbs[bushIndicesList[i]];
-            const name = (obb.name || "").toLowerCase();
-            bushVolEntries[i] = this._getFoliageEntry(name) || this._buildFallbackLobeEntry(obb);
+            const obbIdx = bushIndicesList[i];
+            const obb = obbs[obbIdx];
+            const cx = Math.floor((obb.x || 0) / CELL_SIZE);
+            const cz = Math.floor((obb.z || 0) / CELL_SIZE);
+            const key = `${cx},${cz}`;
+            let bucket = cellMap.get(key);
+            if (!bucket) {
+                bucket = [];
+                cellMap.set(key, bucket);
+            }
+            bucket.push(obbIdx);
         }
 
         const outChunks = [];
-        let bStart = 0;
-        while (bStart < bushIndicesList.length) {
-            let bushIdxTotal = 0;
-            let bushVertTotal = 0;
-            let bEnd = bStart;
-            while (bEnd < bushIndicesList.length) {
-                const entry = bushVolEntries[bEnd];
-                const bIdx = entry.l.length * lobeIdxs;
-                if (bushIdxTotal > 0 && bushIdxTotal + bIdx > MAX_CHUNK_INDICES) break;
-                bushIdxTotal += bIdx;
-                bushVertTotal += entry.l.length * lobeVerts;
-                bEnd++;
-            }
-            if (bushIdxTotal === 0) {
-                bStart = bEnd + 1;
-                continue;
+        for (const cellIndices of cellMap.values()) {
+            const bushVolEntries = new Array(cellIndices.length);
+            for (let i = 0; i < cellIndices.length; i++) {
+                const obb = obbs[cellIndices[i]];
+                const name = (obb.name || "").toLowerCase();
+                bushVolEntries[i] = this._getFoliageEntry(name) || this._buildFallbackLobeEntry(obb);
             }
 
-            const BVD = new Float32Array(bushVertTotal * 10);
-            const BID = new Uint32Array(bushIdxTotal);
-            const state = { bvp: 0, bip: 0, bvo: 0 };
+            let bStart = 0;
+            while (bStart < cellIndices.length) {
+                let bushIdxTotal = 0;
+                let bushVertTotal = 0;
+                let bEnd = bStart;
+                while (bEnd < cellIndices.length) {
+                    const entry = bushVolEntries[bEnd];
+                    const bIdx = entry.l.length * lobeIdxs;
+                    if (bushIdxTotal > 0 && bushIdxTotal + bIdx > MAX_CHUNK_INDICES) break;
+                    bushIdxTotal += bIdx;
+                    bushVertTotal += entry.l.length * lobeVerts;
+                    bEnd++;
+                }
+                if (bushIdxTotal === 0) {
+                    bStart = bEnd + 1;
+                    continue;
+                }
 
-            for (let b = bStart; b < bEnd; b++) {
-                const obbIdx = bushIndicesList[b];
-                this._appendVolumetricFoliage(obbs[obbIdx], obbIdx, bushVolEntries[b], BVD, BID, state);
+                const BVD = new Float32Array(bushVertTotal * 10);
+                const BID = new Uint32Array(bushIdxTotal);
+                const state = { bvp: 0, bip: 0, bvo: 0 };
+
+                for (let b = bStart; b < bEnd; b++) {
+                    const obbIdx = cellIndices[b];
+                    this._appendVolumetricFoliage(obbs[obbIdx], obbIdx, bushVolEntries[b], BVD, BID, state);
+                }
+
+                const usedBVD = (state.bvp < BVD.length) ? BVD.subarray(0, state.bvp) : BVD;
+                const usedBID = (state.bip < BID.length) ? BID.subarray(0, state.bip) : BID;
+                if (usedBID.length > 0) {
+                    const aabb = this._computeVertexDataAabb(usedBVD, state.bvp);
+                    const bvb = gl.createBuffer();
+                    gl.bindBuffer(gl.ARRAY_BUFFER, bvb);
+                    gl.bufferData(gl.ARRAY_BUFFER, usedBVD, gl.STATIC_DRAW);
+
+                    const bib = gl.createBuffer();
+                    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bib);
+                    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, usedBID, gl.STATIC_DRAW);
+
+                    const bvao = this._createSolidChunkVao(gl, bvb, bib, this.bVertexPosition, this.bVertexNormal, this.bVertexColor);
+
+                    outChunks.push({
+                        vertexBuffer: bvb,
+                        indexBuffer: bib,
+                        vao: bvao,
+                        indexCount: state.bip,
+                        minX: aabb.minX, minY: aabb.minY, minZ: aabb.minZ,
+                        maxX: aabb.maxX, maxY: aabb.maxY, maxZ: aabb.maxZ
+                    });
+                }
+                bStart = bEnd;
             }
-
-            const usedBVD = (state.bvp < BVD.length) ? BVD.subarray(0, state.bvp) : BVD;
-            const usedBID = (state.bip < BID.length) ? BID.subarray(0, state.bip) : BID;
-            if (usedBID.length > 0) {
-                const bvb = gl.createBuffer();
-                gl.bindBuffer(gl.ARRAY_BUFFER, bvb);
-                gl.bufferData(gl.ARRAY_BUFFER, usedBVD, gl.STATIC_DRAW);
-
-                const bib = gl.createBuffer();
-                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bib);
-                gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, usedBID, gl.STATIC_DRAW);
-
-                outChunks.push({
-                    vertexBuffer: bvb,
-                    indexBuffer: bib,
-                    indexCount: state.bip
-                });
-            }
-            bStart = bEnd;
         }
         return outChunks;
     }
@@ -2670,6 +3310,7 @@ ${lodFadeBlock}
 
         if (this.currentMap !== buildingHeightmap._mapKey) {
             this._meshCache.clear();
+            if (this._solidLodMeshCache) this._solidLodMeshCache.clear();
         }
 
         const treeOrCustomIndices = [];
@@ -2853,26 +3494,72 @@ ${lodFadeBlock}
         state.bvo = bvo;
     }
 
-    _drawSolidChunkArray(gl, chunkList, stride) {
-        if (!chunkList || chunkList.length === 0) return;
+    _drawSolidChunkArray(gl, chunkList, stride, cullCtx = null) {
+        if (!chunkList || chunkList.length === 0) return 0;
+        const planes = cullCtx ? cullCtx.planes : null;
+        const fogActive = cullCtx ? cullCtx.fogActive : false;
+        const fox = cullCtx ? cullCtx.fox : 0;
+        const foy = cullCtx ? cullCtx.foy : 0;
+        const foz = cullCtx ? cullCtx.foz : 0;
+        const fogDistSq = cullCtx ? cullCtx.fogDistSq : 0;
+        const camX = cullCtx ? cullCtx.camX : 0;
+        const camY = cullCtx ? cullCtx.camY : 0;
+        const camZ = cullCtx ? cullCtx.camZ : 0;
+        const lod1DistSq = cullCtx ? cullCtx.lod1DistSq : Infinity;
+        const lod2DistSq = cullCtx ? cullCtx.lod2DistSq : Infinity;
+        const lod3DistSq = cullCtx ? cullCtx.lod3DistSq : Infinity;
+
+        let drawn = 0;
+        let usedAnyVao = false;
         for (let c = 0; c < chunkList.length; c++) {
             const chunk = chunkList[c];
             if (!chunk || chunk.indexCount === 0) continue;
 
-            gl.bindBuffer(gl.ARRAY_BUFFER, chunk.vertexBuffer);
+            if (cullCtx && !this._isChunkAabbVisible(chunk, planes, fogActive, fox, foy, foz, fogDistSq)) {
+                continue;
+            }
 
-            gl.enableVertexAttribArray(this.aVertexPosition);
-            gl.vertexAttribPointer(this.aVertexPosition, 3, gl.FLOAT, false, stride, 0);
+            let targetRec = chunk;
+            if (cullCtx && chunk.lodBuffers && chunk.lodBuffers.length > 1 && chunk.minX !== undefined) {
+                const dx = Math.max(0.0, Math.max(chunk.minX - camX, camX - chunk.maxX));
+                const dy = Math.max(0.0, Math.max(chunk.minY - camY, camY - chunk.maxY));
+                const dz = Math.max(0.0, Math.max(chunk.minZ - camZ, camZ - chunk.maxZ));
+                const dSq = dx * dx + dy * dy + dz * dz;
+                let lodIdx = 0;
+                if (dSq > lod3DistSq) lodIdx = 3;
+                else if (dSq > lod2DistSq) lodIdx = 2;
+                else if (dSq > lod1DistSq) lodIdx = 1;
+                targetRec = chunk.lodBuffers[Math.min(lodIdx, chunk.lodBuffers.length - 1)] || chunk;
+            }
 
-            gl.enableVertexAttribArray(this.aVertexNormal);
-            gl.vertexAttribPointer(this.aVertexNormal, 3, gl.FLOAT, false, stride, 3 * 4);
+            const activeVao = targetRec.vao;
+            const activeIdxCount = targetRec.indexCount;
+            if (!activeIdxCount) continue;
+            if (activeVao) {
+                gl.bindVertexArray(activeVao);
+                usedAnyVao = true;
+            } else {
+                if (usedAnyVao) {
+                    gl.bindVertexArray(null);
+                    usedAnyVao = false;
+                }
+                gl.bindBuffer(gl.ARRAY_BUFFER, targetRec.vertexBuffer);
+                gl.enableVertexAttribArray(this.aVertexPosition);
+                gl.vertexAttribPointer(this.aVertexPosition, 3, gl.FLOAT, false, stride, 0);
+                gl.enableVertexAttribArray(this.aVertexNormal);
+                gl.vertexAttribPointer(this.aVertexNormal, 3, gl.FLOAT, false, stride, 3 * 4);
+                gl.enableVertexAttribArray(this.aVertexColor);
+                gl.vertexAttribPointer(this.aVertexColor, 4, gl.FLOAT, false, stride, 6 * 4);
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, targetRec.indexBuffer);
+            }
 
-            gl.enableVertexAttribArray(this.aVertexColor);
-            gl.vertexAttribPointer(this.aVertexColor, 4, gl.FLOAT, false, stride, 6 * 4);
-
-            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, chunk.indexBuffer);
-            gl.drawElements(gl.TRIANGLES, chunk.indexCount, gl.UNSIGNED_INT, 0);
+            gl.drawElements(gl.TRIANGLES, activeIdxCount, gl.UNSIGNED_INT, 0);
+            drawn++;
         }
+        if (usedAnyVao) {
+            gl.bindVertexArray(null);
+        }
+        return drawn;
     }
 
     draw() {
@@ -2913,8 +3600,28 @@ ${lodFadeBlock}
         const windTime = (typeof options_3dWind !== "undefined" && !!options_3dWind) ? ((performance.now() * 0.001) % 10000.0 + 0.01) : 0.0;
         const cam = renderer3d.cameraPos;
 
+        // Dynamic-only shadows mode (zero extra VRAM for baked shadow cascades)
+        const useBakedShadows = false;
+        const useNearBakedShadows = false;
+        const useMapSkyAo = false;
+        const skyAoEntry = null;
+
+        const rtsFogBind = (typeof window !== "undefined" && window.rtsFog && typeof window.rtsFog.getWorldFogBinding === "function")
+            ? window.rtsFog.getWorldFogBinding(gl)
+            : null;
+
         gl.activeTexture(gl.TEXTURE5);
         gl.bindTexture(gl.TEXTURE_2D, useShadows ? renderer3d.shadowDepthTex : (renderer3d.shadowDummyTex || null));
+        if (rtsFogBind && rtsFogBind.tex) {
+            gl.activeTexture(gl.TEXTURE6);
+            gl.bindTexture(gl.TEXTURE_2D, rtsFogBind.tex);
+        }
+        gl.activeTexture(gl.TEXTURE7);
+        gl.bindTexture(gl.TEXTURE_2D, useBakedShadows ? this.bakedShadowTex : (renderer3d.shadowDummyTex || null));
+        gl.activeTexture(gl.TEXTURE8);
+        gl.bindTexture(gl.TEXTURE_2D, useNearBakedShadows ? this.nearBakedShadowTex : (renderer3d.shadowDummyTex || null));
+        gl.activeTexture(gl.TEXTURE9);
+        gl.bindTexture(gl.TEXTURE_2D, useMapSkyAo ? skyAoEntry.tex : this._getDummySkyAoTex(gl));
         gl.activeTexture(gl.TEXTURE0);
 
         const bindLightingUniforms = (progInfo) => {
@@ -2927,8 +3634,35 @@ ${lodFadeBlock}
             if (useShadows && progInfo.uLightSpaceMatrix !== null) {
                 gl.uniformMatrix4fv(progInfo.uLightSpaceMatrix, false, renderer3d.lightViewProjMatrix);
             }
+            if (progInfo.uBakedShadowMap !== null && progInfo.uBakedShadowMap !== undefined) gl.uniform1i(progInfo.uBakedShadowMap, 7);
+            if (progInfo.uUseBakedShadows !== null && progInfo.uUseBakedShadows !== undefined) gl.uniform1i(progInfo.uUseBakedShadows, useBakedShadows ? 1 : 0);
+            if (useBakedShadows && progInfo.uBakedLightSpaceMatrix !== null && progInfo.uBakedLightSpaceMatrix !== undefined) {
+                gl.uniformMatrix4fv(progInfo.uBakedLightSpaceMatrix, false, this.bakedLightViewProjMatrix);
+            }
+            if (progInfo.uNearBakedShadowMap !== null && progInfo.uNearBakedShadowMap !== undefined) gl.uniform1i(progInfo.uNearBakedShadowMap, 8);
+            if (progInfo.uUseNearBakedShadows !== null && progInfo.uUseNearBakedShadows !== undefined) gl.uniform1i(progInfo.uUseNearBakedShadows, useNearBakedShadows ? 1 : 0);
+            if (useNearBakedShadows && progInfo.uNearBakedLightSpaceMatrix !== null && progInfo.uNearBakedLightSpaceMatrix !== undefined) {
+                gl.uniformMatrix4fv(progInfo.uNearBakedLightSpaceMatrix, false, this.nearBakedLightViewProjMatrix);
+            }
+            if (progInfo.uMapSkyAoTex !== null && progInfo.uMapSkyAoTex !== undefined) gl.uniform1i(progInfo.uMapSkyAoTex, 9);
+            if (progInfo.uUseMapSkyAo !== null && progInfo.uUseMapSkyAo !== undefined) gl.uniform1i(progInfo.uUseMapSkyAo, useMapSkyAo ? 1 : 0);
+            if (useMapSkyAo) {
+                if (progInfo.uMapSkyAoHalfMap !== null && progInfo.uMapSkyAoHalfMap !== undefined) gl.uniform1f(progInfo.uMapSkyAoHalfMap, skyAoEntry.halfMap);
+                if (progInfo.uMapSkyAoMinY !== null && progInfo.uMapSkyAoMinY !== undefined) gl.uniform1f(progInfo.uMapSkyAoMinY, skyAoEntry.minY);
+                if (progInfo.uMapSkyAoMaxY !== null && progInfo.uMapSkyAoMaxY !== undefined) gl.uniform1f(progInfo.uMapSkyAoMaxY, skyAoEntry.maxY);
+            }
             if (progInfo.uUseVertexAO !== null && progInfo.uUseVertexAO !== undefined) {
                 gl.uniform1i(progInfo.uUseVertexAO, useVertexAO);
+            }
+            if (progInfo.uRtsFogTex !== null && progInfo.uRtsFogTex !== undefined) gl.uniform1i(progInfo.uRtsFogTex, 6);
+            if (progInfo.uRtsFogActive !== null && progInfo.uRtsFogActive !== undefined) {
+                if (rtsFogBind && rtsFogBind.tex) {
+                    gl.uniform1i(progInfo.uRtsFogActive, 1);
+                    if (progInfo.uRtsFogHalfMap !== null) gl.uniform1f(progInfo.uRtsFogHalfMap, rtsFogBind.halfMap);
+                    if (progInfo.uRtsFogWhite !== null) gl.uniform1i(progInfo.uRtsFogWhite, rtsFogBind.isWhite);
+                } else {
+                    gl.uniform1i(progInfo.uRtsFogActive, 0);
+                }
             }
         };
 
@@ -2943,7 +3677,32 @@ ${lodFadeBlock}
         // Pass 1A: Solid Tree Chunks + (Untextured Structure Chunks OR Fallback Unmatched Chunks)
         const activeTreeChunks = useInstancedTex ? texEntry.fallbackTreeChunks : this.treeChunks;
         const activeStructChunks = useInstancedTex ? texEntry.fallbackChunks : this.structChunks;
-        if ((activeTreeChunks && activeTreeChunks.length > 0) || (activeStructChunks && activeStructChunks.length > 0)) {
+        let solidChunksDrawn = 0;
+        const solidChunksTotal = (activeTreeChunks ? activeTreeChunks.length : 0) + (activeStructChunks ? activeStructChunks.length : 0);
+        if (solidChunksTotal > 0) {
+            if (!this._solidFrustumPlanes) this._solidFrustumPlanes = new Float32Array(24);
+            this._extractFrustumPlanes(projMat, viewMat, this._solidFrustumPlanes);
+            const fogActive = !!renderer3d.fogCullActive;
+            const fo = renderer3d.fogCullOrigin || cam;
+            const fogD = fogActive ? (renderer3d.fogCullDist || 0) : 0;
+            const projScale = Math.max(1.0, projMat[5] || 1.0);
+            // Respect the Detail Distance slider (0=Very Low .. 4=Ultra) even when textures are OFF!
+            const lodPreset = (typeof options_LodDistancePreset !== "undefined") ? Math.max(0, Math.min(4, Math.round(options_LodDistancePreset))) : 2;
+            const distMul = [0.60, 0.80, 1.0, 1.45, 2.40][lodPreset] * (renderer3d.isTopDown ? 1.35 : 1.0) * projScale;
+            const d1 = 155.0 * distMul;
+            const d2 = 340.0 * distMul;
+            const d3 = 680.0 * distMul;
+            const cullCtx = {
+                planes: this._solidFrustumPlanes,
+                fogActive,
+                fox: fo[0], foy: fo[1], foz: fo[2],
+                fogDistSq: fogD * fogD,
+                camX: cam[0], camY: cam[1], camZ: cam[2],
+                lod1DistSq: d1 * d1,
+                lod2DistSq: d2 * d2,
+                lod3DistSq: d3 * d3
+            };
+
             gl.useProgram(this.program);
             gl.uniformMatrix4fv(this.uProjectionMatrix, false, projMat);
             gl.uniformMatrix4fv(this.uViewMatrix, false, viewMat);
@@ -2954,17 +3713,47 @@ ${lodFadeBlock}
             if (useShadows && this.uLightSpaceMatrix !== null) {
                 gl.uniformMatrix4fv(this.uLightSpaceMatrix, false, renderer3d.lightViewProjMatrix);
             }
+            if (this.uBakedShadowMap !== null && this.uBakedShadowMap !== undefined) gl.uniform1i(this.uBakedShadowMap, 7);
+            if (this.uUseBakedShadows !== null && this.uUseBakedShadows !== undefined) gl.uniform1i(this.uUseBakedShadows, useBakedShadows ? 1 : 0);
+            if (useBakedShadows && this.uBakedLightSpaceMatrix !== null && this.uBakedLightSpaceMatrix !== undefined) {
+                gl.uniformMatrix4fv(this.uBakedLightSpaceMatrix, false, this.bakedLightViewProjMatrix);
+            }
+            if (this.uNearBakedShadowMap !== null && this.uNearBakedShadowMap !== undefined) gl.uniform1i(this.uNearBakedShadowMap, 8);
+            if (this.uUseNearBakedShadows !== null && this.uUseNearBakedShadows !== undefined) gl.uniform1i(this.uUseNearBakedShadows, useNearBakedShadows ? 1 : 0);
+            if (useNearBakedShadows && this.uNearBakedLightSpaceMatrix !== null && this.uNearBakedLightSpaceMatrix !== undefined) {
+                gl.uniformMatrix4fv(this.uNearBakedLightSpaceMatrix, false, this.nearBakedLightViewProjMatrix);
+            }
+            if (this.uMapSkyAoTex !== null && this.uMapSkyAoTex !== undefined) gl.uniform1i(this.uMapSkyAoTex, 9);
+            if (this.uUseMapSkyAo !== null && this.uUseMapSkyAo !== undefined) gl.uniform1i(this.uUseMapSkyAo, useMapSkyAo ? 1 : 0);
+            if (useMapSkyAo) {
+                if (this.uMapSkyAoHalfMap !== null && this.uMapSkyAoHalfMap !== undefined) gl.uniform1f(this.uMapSkyAoHalfMap, skyAoEntry.halfMap);
+                if (this.uMapSkyAoMinY !== null && this.uMapSkyAoMinY !== undefined) gl.uniform1f(this.uMapSkyAoMinY, skyAoEntry.minY);
+                if (this.uMapSkyAoMaxY !== null && this.uMapSkyAoMaxY !== undefined) gl.uniform1f(this.uMapSkyAoMaxY, skyAoEntry.maxY);
+            }
+            if (this.uRtsFogTex !== null && this.uRtsFogTex !== undefined) gl.uniform1i(this.uRtsFogTex, 6);
+            if (this.uRtsFogActive !== null && this.uRtsFogActive !== undefined) {
+                if (rtsFogBind && rtsFogBind.tex) {
+                    gl.uniform1i(this.uRtsFogActive, 1);
+                    if (this.uRtsFogHalfMap !== null) gl.uniform1f(this.uRtsFogHalfMap, rtsFogBind.halfMap);
+                    if (this.uRtsFogWhite !== null) gl.uniform1i(this.uRtsFogWhite, rtsFogBind.isWhite);
+                } else {
+                    gl.uniform1i(this.uRtsFogActive, 0);
+                }
+            }
 
             const stride = 10 * 4;
-            this._drawSolidChunkArray(gl, activeTreeChunks, stride);
-            this._drawSolidChunkArray(gl, activeStructChunks, stride);
+            solidChunksDrawn += this._drawSolidChunkArray(gl, activeTreeChunks, stride, cullCtx);
+            solidChunksDrawn += this._drawSolidChunkArray(gl, activeStructChunks, stride, cullCtx);
 
             gl.disableVertexAttribArray(this.aVertexPosition);
             gl.disableVertexAttribArray(this.aVertexNormal);
             gl.disableVertexAttribArray(this.aVertexColor);
         }
 
-        // Pass 1B: GPU-Instanced Textured Structures + 256m Static World Chunks
+        // Disable polygon offset before textured structures so coplanar grazing-angle Z-fighting is NOT amplified!
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+
+        // Pass 1B: GPU-Instanced Textured Structures + 256m Static World Chunks (LOD0/1/2/3/4)
         if (useInstancedTex) {
             this._updateVisibleTexBatches(texEntry, projMat, viewMat);
 
@@ -3115,7 +3904,9 @@ ${lodFadeBlock}
                 instAlphaCalls: alBatches.length,
                 chunkOpaqueCalls: chunkOpBatches.length,
                 chunkAlphaCalls: chunkAlBatches.length,
-                visInstances: texEntry.lastVisCount || 0
+                visInstances: texEntry.lastVisCount || 0,
+                solidChunksDrawn,
+                solidChunksTotal
             };
         } else {
             this.lastDrawStats = {
@@ -3123,7 +3914,9 @@ ${lodFadeBlock}
                 instAlphaCalls: 0,
                 chunkOpaqueCalls: 0,
                 chunkAlphaCalls: 0,
-                visInstances: 0
+                visInstances: 0,
+                solidChunksDrawn,
+                solidChunksTotal
             };
         }
 
@@ -3145,11 +3938,28 @@ ${lodFadeBlock}
 
         const gl = renderer3d.gl;
         const stride = 10 * 4;
+        const projMat = renderer3d.getCurrentProjectionMatrix();
+        const viewMat = renderer3d.getCurrentViewMatrix();
+        const cam = renderer3d.cameraPos;
+        if (!this._solidFrustumPlanes) this._solidFrustumPlanes = new Float32Array(24);
+        this._extractFrustumPlanes(projMat, viewMat, this._solidFrustumPlanes);
+        const projScale = Math.max(1.0, projMat[5] || 1.0);
+        const fogActive = !!renderer3d.fogCullActive;
+        const fo = renderer3d.fogCullOrigin || cam;
+        // Smoothly fade volumetric bushes out over 420m..660m (scaled by zoom) and cull chunks past 680m
+        const fadeStart = 420.0 * projScale;
+        const fadeEnd = 660.0 * projScale;
+        const maxBushDist = 685.0 * projScale;
+        const bushDist = fogActive ? Math.min(renderer3d.fogCullDist || maxBushDist, maxBushDist) : maxBushDist;
+        const bushDistSq = bushDist * bushDist;
 
         gl.useProgram(this.bushProgram);
-        gl.uniformMatrix4fv(this.bProjectionMatrix, false, renderer3d.getCurrentProjectionMatrix());
-        gl.uniformMatrix4fv(this.bViewMatrix, false, renderer3d.getCurrentViewMatrix());
-        gl.uniform3f(this.bCameraPos, renderer3d.cameraPos[0], renderer3d.cameraPos[1], renderer3d.cameraPos[2]);
+        gl.uniformMatrix4fv(this.bProjectionMatrix, false, projMat);
+        gl.uniformMatrix4fv(this.bViewMatrix, false, viewMat);
+        gl.uniform3f(this.bCameraPos, cam[0], cam[1], cam[2]);
+        if (this.bBushFadeRange !== null && this.bBushFadeRange !== undefined) {
+            gl.uniform2f(this.bBushFadeRange, fadeStart, fadeEnd);
+        }
         if (this.bSunDir !== null) {
             const sunDir = (typeof renderer3d.getMapSunDirection === "function") ? renderer3d.getMapSunDirection() : [0.4508, 0.8515, -0.3005];
             gl.uniform3f(this.bSunDir, sunDir[0], sunDir[1], sunDir[2]);
@@ -3162,7 +3972,6 @@ ${lodFadeBlock}
             const fogOn = !!(renderer3d.fogCullActive && typeof renderer3d.getMapFogConfig === "function");
             if (fogOn) {
                 const fCfg = renderer3d.getMapFogConfig();
-                const fo = renderer3d.fogCullOrigin || renderer3d.cameraPos;
                 gl.uniform1i(this.bUseFog, 1);
                 gl.uniform3f(this.bFogOrigin, fo[0], fo[1], fo[2]);
                 gl.uniform4fv(this.bFogRange, fCfg.fogRange);
@@ -3182,23 +3991,35 @@ ${lodFadeBlock}
         gl.enable(gl.POLYGON_OFFSET_FILL);
         gl.polygonOffset(-1.0, -1.0);
 
+        let usedAnyVao = false;
         for (let c = 0; c < activeBushChunks.length; c++) {
             const chunk = activeBushChunks[c];
-            if (chunk.indexCount === 0) continue;
+            if (!chunk || chunk.indexCount === 0) continue;
+            if (!this._isChunkAabbVisible(chunk, this._solidFrustumPlanes, true, fo[0], fo[1], fo[2], bushDistSq)) {
+                continue;
+            }
 
-            gl.bindBuffer(gl.ARRAY_BUFFER, chunk.vertexBuffer);
-
-            gl.enableVertexAttribArray(this.bVertexPosition);
-            gl.vertexAttribPointer(this.bVertexPosition, 3, gl.FLOAT, false, stride, 0);
-
-            gl.enableVertexAttribArray(this.bVertexNormal);
-            gl.vertexAttribPointer(this.bVertexNormal, 3, gl.FLOAT, false, stride, 3 * 4);
-
-            gl.enableVertexAttribArray(this.bVertexColor);
-            gl.vertexAttribPointer(this.bVertexColor, 4, gl.FLOAT, false, stride, 6 * 4);
-
-            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, chunk.indexBuffer);
+            if (chunk.vao) {
+                gl.bindVertexArray(chunk.vao);
+                usedAnyVao = true;
+            } else {
+                if (usedAnyVao) {
+                    gl.bindVertexArray(null);
+                    usedAnyVao = false;
+                }
+                gl.bindBuffer(gl.ARRAY_BUFFER, chunk.vertexBuffer);
+                gl.enableVertexAttribArray(this.bVertexPosition);
+                gl.vertexAttribPointer(this.bVertexPosition, 3, gl.FLOAT, false, stride, 0);
+                gl.enableVertexAttribArray(this.bVertexNormal);
+                gl.vertexAttribPointer(this.bVertexNormal, 3, gl.FLOAT, false, stride, 3 * 4);
+                gl.enableVertexAttribArray(this.bVertexColor);
+                gl.vertexAttribPointer(this.bVertexColor, 4, gl.FLOAT, false, stride, 6 * 4);
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, chunk.indexBuffer);
+            }
             gl.drawElements(gl.TRIANGLES, chunk.indexCount, gl.UNSIGNED_INT, 0);
+        }
+        if (usedAnyVao) {
+            gl.bindVertexArray(null);
         }
 
         gl.disableVertexAttribArray(this.bVertexPosition);
@@ -3208,6 +4029,508 @@ ${lodFadeBlock}
         gl.depthMask(true);
         gl.disable(gl.POLYGON_OFFSET_FILL);
         gl.disable(gl.BLEND);
+    }
+
+    /**
+     * One-shot GPU static shadow baker:
+     * - Always uses 4096x4096 (when supported) tightly fitted to the REAL building/tree AABB
+     *   and tight light-space Z depth range (~260m) for crisp shadows with zero wall light-leak.
+     * - When Building Textures are ON, bakes the EXACT textured geometry (texEntry static chunks
+     *   + fallback chunks) so roofs NEVER self-shadow against slightly taller collision boxes!
+     */
+    _ensureBakedStaticShadows(gl, mapKey, texEntry, useInstancedTex) {
+        if (!gl || !this.shadowSolidProgram) return;
+        const activeTreeChunks = useInstancedTex ? texEntry.fallbackTreeChunks : this.treeChunks;
+        const activeStructChunks = useInstancedTex ? texEntry.fallbackChunks : this.structChunks;
+        const sLen = activeStructChunks ? activeStructChunks.length : 0;
+        const tLen = activeTreeChunks ? activeTreeChunks.length : 0;
+        const texChunks = (useInstancedTex && texEntry && Array.isArray(texEntry.staticChunks)) ? texEntry.staticChunks : null;
+        const texChunkLen = texChunks ? texChunks.length : 0;
+        if (sLen === 0 && tLen === 0 && texChunkLen === 0) {
+            this.bakedShadowReady = false;
+            return;
+        }
+        const sunDir = (typeof renderer3d !== "undefined" && renderer3d && typeof renderer3d.getMapSunDirection === "function")
+            ? renderer3d.getMapSunDirection()
+            : [0.4508, 0.8515, -0.3005];
+        const hasTerrainDepth = !!(typeof terrainRenderer !== "undefined" && terrainRenderer && terrainRenderer.segments && terrainRenderer.segments.length > 0);
+        const sig = `${mapKey || ""}|tex:${useInstancedTex ? 1 : 0}|trn:${hasTerrainDepth ? 1 : 0}|${sLen}|${tLen}|${texChunkLen}|${sunDir[0].toFixed(3)},${sunDir[1].toFixed(3)},${sunDir[2].toFixed(3)}`;
+        if (this.bakedShadowReady && this._bakedShadowSig === sig) return;
+
+        // 4096x4096 far cascade (64MB VRAM instead of 256MB -> saves 192MB VRAM; close-up <=72m uses near 4096 cache at 3.5cm/texel!)
+        const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
+        const targetSize = (maxTex >= 4096) ? 4096 : 2048;
+
+        if (!this.bakedShadowFbo || !this.bakedShadowTex || this.bakedShadowSize !== targetSize) {
+            if (this.bakedShadowTex) gl.deleteTexture(this.bakedShadowTex);
+            if (this.bakedShadowFbo) gl.deleteFramebuffer(this.bakedShadowFbo);
+            this.bakedShadowSize = targetSize;
+            this.bakedShadowTex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, this.bakedShadowTex);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, targetSize, targetSize, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
+
+            this.bakedShadowFbo = gl.createFramebuffer();
+            const prevFboInit = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.bakedShadowFbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.bakedShadowTex, 0);
+            gl.drawBuffers([gl.NONE]);
+            gl.readBuffer(gl.NONE);
+            const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, prevFboInit);
+            if (status !== gl.FRAMEBUFFER_COMPLETE) {
+                this.bakedShadowReady = false;
+                return;
+            }
+        }
+
+        // Compute TIGHT world bounding box of all actual structures & trees so every texel covers real geometry!
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+        const growBounds = (list) => {
+            if (!list) return;
+            for (let i = 0; i < list.length; i++) {
+                const c = list[i];
+                if (!c || c.minX === undefined) continue;
+                if (c.minX < minX) minX = c.minX;
+                if (c.maxX > maxX) maxX = c.maxX;
+                if (c.minY < minY) minY = c.minY;
+                if (c.maxY > maxY) maxY = c.maxY;
+                if (c.minZ < minZ) minZ = c.minZ;
+                if (c.maxZ > maxZ) maxZ = c.maxZ;
+            }
+        };
+        growBounds(activeStructChunks);
+        growBounds(activeTreeChunks);
+        if (texChunks) growBounds(texChunks);
+        if (!Number.isFinite(minX)) {
+            const halfM = ((typeof MapSize !== "undefined" && Number(MapSize) > 0) ? Number(MapSize) * 512 : 1024);
+            minX = -halfM; maxX = halfM; minY = 0; maxY = 120; minZ = -halfM; maxZ = halfM;
+        }
+
+        const cx = (minX + maxX) * 0.5;
+        const cy = (minY + maxY) * 0.5;
+        const cz = (minZ + maxZ) * 0.5;
+        const up = (Math.abs(sunDir[1]) > 0.97) ? [0, 0, 1] : [0, 1, 0];
+        const lightView = mat4.lookAt(
+            mat4.create(),
+            [cx + sunDir[0] * 100.0, cy + sunDir[1] * 100.0, cz + sunDir[2] * 100.0],
+            [cx, cy, cz],
+            up
+        );
+
+        // Project all 8 corners of the tight world AABB into light-view space for exact tight ortho + near/far!
+        let lMinX = Infinity, lMaxX = -Infinity, lMinY = Infinity, lMaxY = -Infinity, lMinZ = Infinity, lMaxZ = -Infinity;
+        const corners = [
+            [minX, minY, minZ], [maxX, minY, minZ], [minX, maxY, minZ], [maxX, maxY, minZ],
+            [minX, minY, maxZ], [maxX, minY, maxZ], [minX, maxY, maxZ], [maxX, maxY, maxZ]
+        ];
+        const tmpV = vec4.create();
+        for (let i = 0; i < 8; i++) {
+            vec4.transformMat4(tmpV, [corners[i][0], corners[i][1], corners[i][2], 1.0], lightView);
+            if (tmpV[0] < lMinX) lMinX = tmpV[0];
+            if (tmpV[0] > lMaxX) lMaxX = tmpV[0];
+            if (tmpV[1] < lMinY) lMinY = tmpV[1];
+            if (tmpV[1] > lMaxY) lMaxY = tmpV[1];
+            if (tmpV[2] < lMinZ) lMinZ = tmpV[2];
+            if (tmpV[2] > lMaxZ) lMaxZ = tmpV[2];
+        }
+        const padXY = 12.0;
+        const nearZ = Math.max(1.0, -lMaxZ - 25.0);
+        const farZ = Math.max(nearZ + 20.0, -lMinZ + 25.0);
+
+        if (!this.bakedLightViewProjMatrix) this.bakedLightViewProjMatrix = mat4.create();
+        const lightProj = mat4.ortho(
+            mat4.create(),
+            lMinX - padXY, lMaxX + padXY,
+            lMinY - padXY, lMaxY + padXY,
+            nearZ, farZ
+        );
+        mat4.multiply(this.bakedLightViewProjMatrix, lightProj, lightView);
+
+        // Save current GL state so baking inside draw() is 100% transparent to the main pass
+        const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+        const prevViewport = gl.getParameter(gl.VIEWPORT);
+        const prevBlend = gl.isEnabled(gl.BLEND);
+        const prevPolyOff = gl.isEnabled(gl.POLYGON_OFFSET_FILL);
+        const prevCull = gl.isEnabled(gl.CULL_FACE);
+
+        gl.bindVertexArray(null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.bakedShadowFbo);
+        gl.viewport(0, 0, this.bakedShadowSize, this.bakedShadowSize);
+        gl.colorMask(false, false, false, false);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+        gl.disable(gl.CULL_FACE); // Double-sided walls/parapets block light cleanly with zero light leak!
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(2.2, 2.0); // Full slope-scaled depth bias: eliminates sawtooth ▲▲▲ acne on grazing parapet walls!
+        gl.clearDepth(1.0);
+        gl.clear(gl.DEPTH_BUFFER_BIT);
+
+        // 1. Bake Terrain (so hills/mountains cast real shadows onto structures & trees, while terrain NEVER double-shadows!)
+        const sp = this.shadowSolidProgram;
+        gl.useProgram(sp.program);
+        gl.uniformMatrix4fv(sp.uLightSpaceMatrix, false, this.bakedLightViewProjMatrix);
+        if (hasTerrainDepth && typeof terrainRenderer.drawDepth === "function") {
+            terrainRenderer.drawDepth(sp.aPos);
+        }
+        // 2. Bake solid chunks (all structures/trees when textures OFF, or unmatched fallback chunks when textures ON)
+        const stride = 10 * 4;
+        const bakeSolidList = (list) => {
+            if (!list) return;
+            for (let c = 0; c < list.length; c++) {
+                const chunk = list[c];
+                if (!chunk || chunk.indexCount === 0) continue;
+                gl.bindBuffer(gl.ARRAY_BUFFER, chunk.vertexBuffer);
+                gl.enableVertexAttribArray(sp.aPos);
+                gl.vertexAttribPointer(sp.aPos, 3, gl.FLOAT, false, stride, 0);
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, chunk.indexBuffer);
+                gl.drawElements(gl.TRIANGLES, chunk.indexCount, gl.UNSIGNED_INT, 0);
+            }
+        };
+        bakeSolidList(activeTreeChunks);
+        bakeSolidList(activeStructChunks);
+        gl.disableVertexAttribArray(sp.aPos);
+
+        // 2. When Building Textures are ON, bake 100% EXACT LOD0 instanced geometry (matches rendered LOD0 roofs/parapets triangle-for-triangle!)
+        if (useInstancedTex && texEntry && texEntry.vao && texEntry.instanceCount > 0 && texEntry.templateList && this.shadowInstOpaqueProgram) {
+            const tmplList = texEntry.templateList;
+            const instTmpl = texEntry.instTmpl;
+            const nInst = texEntry.instanceCount;
+            const counts = new Int32Array(tmplList.length);
+            for (let i = 0; i < nInst; i++) counts[instTmpl[i]]++;
+            const offsets = new Int32Array(tmplList.length);
+            const cursors = new Int32Array(tmplList.length);
+            let runOff = 0;
+            for (let t = 0; t < tmplList.length; t++) {
+                offsets[t] = runOff;
+                cursors[t] = runOff;
+                runOff += counts[t];
+            }
+            const visBuf = texEntry.visibleIdsBuf;
+            for (let i = 0; i < nInst; i++) {
+                visBuf[cursors[instTmpl[i]]++] = i;
+            }
+            const rowsUsed = Math.max(1, Math.ceil(runOff / 1024));
+            gl.activeTexture(gl.TEXTURE2);
+            gl.bindTexture(gl.TEXTURE_2D, texEntry.visibleIdsTex);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1024, rowsUsed, gl.RED_INTEGER, gl.INT, visBuf.subarray(0, rowsUsed * 1024));
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, texEntry.instanceDataTex);
+
+            gl.bindVertexArray(texEntry.vao);
+            const ip = this.shadowInstOpaqueProgram;
+            gl.useProgram(ip.program);
+            gl.uniformMatrix4fv(ip.uLightSpaceMatrix, false, this.bakedLightViewProjMatrix);
+            gl.uniform1i(ip.uInstanceDataTex, 1);
+            gl.uniform1i(ip.uVisibleIdsTex, 2);
+            for (let t = 0; t < tmplList.length; t++) {
+                if (counts[t] === 0) continue;
+                const r0 = tmplList[t].lods[0];
+                if (r0 && r0[1] > 0) {
+                    gl.uniform1i(ip.uBaseInstance, offsets[t]);
+                    gl.drawElementsInstanced(gl.TRIANGLES, r0[1], gl.UNSIGNED_INT, r0[0] * 4, counts[t]);
+                }
+            }
+            if (this.shadowInstAlphaProgram && texEntry.texArray) {
+                const iap = this.shadowInstAlphaProgram;
+                gl.useProgram(iap.program);
+                gl.uniformMatrix4fv(iap.uLightSpaceMatrix, false, this.bakedLightViewProjMatrix);
+                gl.activeTexture(gl.TEXTURE0);
+                gl.bindTexture(gl.TEXTURE_2D_ARRAY, texEntry.texArray);
+                gl.uniform1i(iap.uTexArray, 0);
+                gl.uniform1i(iap.uInstanceDataTex, 1);
+                gl.uniform1i(iap.uVisibleIdsTex, 2);
+                for (let t = 0; t < tmplList.length; t++) {
+                    if (counts[t] === 0) continue;
+                    const r0 = tmplList[t].lods[0];
+                    if (r0 && r0[3] > 0) {
+                        gl.uniform1i(iap.uBaseInstance, offsets[t]);
+                        gl.drawElementsInstanced(gl.TRIANGLES, r0[3], gl.UNSIGNED_INT, r0[2] * 4, counts[t]);
+                    }
+                }
+            }
+            gl.bindVertexArray(null);
+            // Force camera visibility batch rebuild on this frame since we temporarily populated visibleIdsTex
+            texEntry.cullDirty = true;
+        }
+
+        // Restore main pass GL state cleanly
+        gl.colorMask(true, true, true, true);
+        if (prevCull) gl.enable(gl.CULL_FACE);
+        if (!prevPolyOff) gl.disable(gl.POLYGON_OFFSET_FILL);
+        if (prevBlend) gl.enable(gl.BLEND);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+        gl.viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+
+        this.bakedShadowReady = true;
+        this._bakedShadowSig = sig;
+        this.bakedShadowBakeCount = (this.bakedShadowBakeCount || 0) + 1;
+    }
+
+    /**
+     * Near High-Res Static Shadow Cache (Cascade 0: 4096x4096 covering ±72m = 3.5cm/texel!).
+     * Re-bakes ONLY when camera moves > 30m from cache center (0 ms/frame while stationary or orbiting),
+     * rendering Terrain + nearby LOD0 structures + trees for razor-sharp close-up shadows.
+     */
+    _ensureNearBakedStaticShadows(gl, mapKey, texEntry, useInstancedTex, cam) {
+        if (!gl || !this.shadowSolidProgram || !cam) return;
+        const activeTreeChunks = useInstancedTex ? texEntry.fallbackTreeChunks : this.treeChunks;
+        const activeStructChunks = useInstancedTex ? texEntry.fallbackChunks : this.structChunks;
+        const sLen = activeStructChunks ? activeStructChunks.length : 0;
+        const tLen = activeTreeChunks ? activeTreeChunks.length : 0;
+        const nInst = (useInstancedTex && texEntry && texEntry.instanceCount > 0) ? texEntry.instanceCount : 0;
+        if (sLen === 0 && tLen === 0 && nInst === 0) {
+            this.nearBakedShadowReady = false;
+            return;
+        }
+        const sunDir = (typeof renderer3d !== "undefined" && renderer3d && typeof renderer3d.getMapSunDirection === "function")
+            ? renderer3d.getMapSunDirection()
+            : [0.4508, 0.8515, -0.3005];
+        const hasTerrainDepth = !!(typeof terrainRenderer !== "undefined" && terrainRenderer && terrainRenderer.segments && terrainRenderer.segments.length > 0);
+        const baseSig = `${mapKey || ""}|tex:${useInstancedTex ? 1 : 0}|trn:${hasTerrainDepth ? 1 : 0}|${sLen}|${tLen}|${nInst}|${sunDir[0].toFixed(3)},${sunDir[1].toFixed(3)},${sunDir[2].toFixed(3)}`;
+
+        // Focus 55m ahead of camera along horizontal view direction so near 4096 cache covers ~165m forward!
+        const yaw = (typeof renderer3d !== "undefined" && renderer3d && typeof renderer3d.cameraYaw === "number") ? renderer3d.cameraYaw : 0.0;
+        const fx = cam[0] + Math.sin(yaw) * 55.0;
+        const fy = cam[1];
+        const fz = cam[2] - Math.cos(yaw) * 55.0;
+        if (this.nearBakedShadowReady && this._nearBakedSig === baseSig && this._nearBakedCenter) {
+            const dx = fx - this._nearBakedCenter[0];
+            const dz = fz - this._nearBakedCenter[2];
+            if (dx * dx + dz * dz < 42.0 * 42.0) {
+                return; // Zero per-frame cost while focus stays within 42m of cached center!
+            }
+        }
+
+        const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
+        const nearSize = (maxTex >= 4096) ? 4096 : 2048;
+        if (!this.nearBakedShadowFbo || !this.nearBakedShadowTex || this.nearBakedShadowSize !== nearSize) {
+            if (this.nearBakedShadowTex) gl.deleteTexture(this.nearBakedShadowTex);
+            if (this.nearBakedShadowFbo) gl.deleteFramebuffer(this.nearBakedShadowFbo);
+            this.nearBakedShadowSize = nearSize;
+            this.nearBakedShadowTex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, this.nearBakedShadowTex);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, nearSize, nearSize, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
+
+            this.nearBakedShadowFbo = gl.createFramebuffer();
+            const prevFboInit = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.nearBakedShadowFbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.nearBakedShadowTex, 0);
+            gl.drawBuffers([gl.NONE]);
+            gl.readBuffer(gl.NONE);
+            const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, prevFboInit);
+            if (st !== gl.FRAMEBUFFER_COMPLETE) {
+                this.nearBakedShadowReady = false;
+                return;
+            }
+        }
+
+        const halfExt = 110.0; // 220m x 220m -> 5.3cm/texel at 4096px, covers ~165m ahead of camera!
+        const up = (Math.abs(sunDir[1]) > 0.97) ? [0, 0, 1] : [0, 1, 0];
+        const lightView = mat4.lookAt(
+            mat4.create(),
+            [fx + sunDir[0] * 180.0, fy + sunDir[1] * 180.0, fz + sunDir[2] * 180.0],
+            [fx, fy, fz],
+            up
+        );
+        const lightProj = mat4.ortho(mat4.create(), -halfExt, halfExt, -halfExt, halfExt, 1.0, 420.0);
+        if (!this.nearBakedLightViewProjMatrix) this.nearBakedLightViewProjMatrix = mat4.create();
+        mat4.multiply(this.nearBakedLightViewProjMatrix, lightProj, lightView);
+
+        const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+        const prevViewport = gl.getParameter(gl.VIEWPORT);
+        const prevBlend = gl.isEnabled(gl.BLEND);
+        const prevPolyOff = gl.isEnabled(gl.POLYGON_OFFSET_FILL);
+        const prevCull = gl.isEnabled(gl.CULL_FACE);
+
+        gl.bindVertexArray(null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.nearBakedShadowFbo);
+        gl.viewport(0, 0, nearSize, nearSize);
+        gl.colorMask(false, false, false, false);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LEQUAL);
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+        gl.disable(gl.CULL_FACE);
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(2.0, 2.0);
+        gl.clearDepth(1.0);
+        gl.clear(gl.DEPTH_BUFFER_BIT);
+
+        const cullR = halfExt + 55.0;
+        const minX = fx - cullR, maxX = fx + cullR;
+        const minZ = fz - cullR, maxZ = fz + cullR;
+
+        const sp = this.shadowSolidProgram;
+        gl.useProgram(sp.program);
+        gl.uniformMatrix4fv(sp.uLightSpaceMatrix, false, this.nearBakedLightViewProjMatrix);
+        if (hasTerrainDepth && typeof terrainRenderer.drawDepth === "function") {
+            terrainRenderer.drawDepth(sp.aPos, null, fx, fy, fz, cullR + 30.0);
+        }
+        const stride = 10 * 4;
+        const drawNearSolid = (list) => {
+            if (!list) return;
+            for (let c = 0; c < list.length; c++) {
+                const chunk = list[c];
+                if (!chunk || chunk.indexCount === 0) continue;
+                if (chunk.minX !== undefined && (chunk.maxX < minX || chunk.minX > maxX || chunk.maxZ < minZ || chunk.minZ > maxZ)) continue;
+                gl.bindBuffer(gl.ARRAY_BUFFER, chunk.vertexBuffer);
+                gl.enableVertexAttribArray(sp.aPos);
+                gl.vertexAttribPointer(sp.aPos, 3, gl.FLOAT, false, stride, 0);
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, chunk.indexBuffer);
+                gl.drawElements(gl.TRIANGLES, chunk.indexCount, gl.UNSIGNED_INT, 0);
+            }
+        };
+        drawNearSolid(activeTreeChunks);
+        drawNearSolid(activeStructChunks);
+        gl.disableVertexAttribArray(sp.aPos);
+
+        if (useInstancedTex && texEntry && texEntry.vao && nInst > 0 && texEntry.templateList && this.shadowInstOpaqueProgram) {
+            const tmplList = texEntry.templateList;
+            const instTmpl = texEntry.instTmpl;
+            const sx = texEntry.instSphereX;
+            const sz = texEntry.instSphereZ;
+            const sr = texEntry.instSphereR;
+            const counts = new Int32Array(tmplList.length);
+            const nearIds = [];
+            for (let i = 0; i < nInst; i++) {
+                const r = sr[i];
+                if (sx[i] + r < minX || sx[i] - r > maxX || sz[i] + r < minZ || sz[i] - r > maxZ) continue;
+                counts[instTmpl[i]]++;
+                nearIds.push(i);
+            }
+            if (nearIds.length > 0) {
+                const offsets = new Int32Array(tmplList.length);
+                const cursors = new Int32Array(tmplList.length);
+                let runOff = 0;
+                for (let t = 0; t < tmplList.length; t++) {
+                    offsets[t] = runOff;
+                    cursors[t] = runOff;
+                    runOff += counts[t];
+                }
+                const visBuf = texEntry.visibleIdsBuf;
+                for (let k = 0; k < nearIds.length; k++) {
+                    const i = nearIds[k];
+                    visBuf[cursors[instTmpl[i]]++] = i;
+                }
+                const rowsUsed = Math.max(1, Math.ceil(runOff / 1024));
+                gl.activeTexture(gl.TEXTURE2);
+                gl.bindTexture(gl.TEXTURE_2D, texEntry.visibleIdsTex);
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1024, rowsUsed, gl.RED_INTEGER, gl.INT, visBuf.subarray(0, rowsUsed * 1024));
+                gl.activeTexture(gl.TEXTURE1);
+                gl.bindTexture(gl.TEXTURE_2D, texEntry.instanceDataTex);
+
+                gl.bindVertexArray(texEntry.vao);
+                const ip = this.shadowInstOpaqueProgram;
+                gl.useProgram(ip.program);
+                gl.uniformMatrix4fv(ip.uLightSpaceMatrix, false, this.nearBakedLightViewProjMatrix);
+                gl.uniform1i(ip.uInstanceDataTex, 1);
+                gl.uniform1i(ip.uVisibleIdsTex, 2);
+                for (let t = 0; t < tmplList.length; t++) {
+                    if (counts[t] === 0) continue;
+                    const r0 = tmplList[t].lods[0];
+                    if (r0 && r0[1] > 0) {
+                        gl.uniform1i(ip.uBaseInstance, offsets[t]);
+                        gl.drawElementsInstanced(gl.TRIANGLES, r0[1], gl.UNSIGNED_INT, r0[0] * 4, counts[t]);
+                    }
+                }
+                if (this.shadowInstAlphaProgram && texEntry.texArray) {
+                    const iap = this.shadowInstAlphaProgram;
+                    gl.useProgram(iap.program);
+                    gl.uniformMatrix4fv(iap.uLightSpaceMatrix, false, this.nearBakedLightViewProjMatrix);
+                    gl.activeTexture(gl.TEXTURE0);
+                    gl.bindTexture(gl.TEXTURE_2D_ARRAY, texEntry.texArray);
+                    gl.uniform1i(iap.uTexArray, 0);
+                    gl.uniform1i(iap.uInstanceDataTex, 1);
+                    gl.uniform1i(iap.uVisibleIdsTex, 2);
+                    for (let t = 0; t < tmplList.length; t++) {
+                        if (counts[t] === 0) continue;
+                        const r0 = tmplList[t].lods[0];
+                        if (r0 && r0[3] > 0) {
+                            gl.uniform1i(iap.uBaseInstance, offsets[t]);
+                            gl.drawElementsInstanced(gl.TRIANGLES, r0[3], gl.UNSIGNED_INT, r0[2] * 4, counts[t]);
+                        }
+                    }
+                }
+                gl.bindVertexArray(null);
+                texEntry.cullDirty = true;
+            }
+        }
+
+        gl.colorMask(true, true, true, true);
+        if (prevCull) gl.enable(gl.CULL_FACE);
+        if (!prevPolyOff) gl.disable(gl.POLYGON_OFFSET_FILL);
+        if (prevBlend) gl.enable(gl.BLEND);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+        gl.viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+
+        this.nearBakedShadowReady = true;
+        this._nearBakedSig = baseSig;
+        this._nearBakedCenter = [fx, fy, fz];
+    }
+
+    _getDummySkyAoTex(gl) {
+        if (!this._dummySkyAoTex) {
+            const t = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, t);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 255, 255, 255]));
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.bindTexture(gl.TEXTURE_2D, null);
+            this._dummySkyAoTex = t;
+        }
+        return this._dummySkyAoTex;
+    }
+
+    _ensureMapSkyAoLoaded(gl, mapKey) {
+        if (!mapKey) return null;
+        if (!this._mapSkyAoCache) this._mapSkyAoCache = new Map();
+        const existing = this._mapSkyAoCache.get(mapKey);
+        if (existing) return existing;
+        const entry = { ready: false, tex: null, halfMap: 1024, minY: 0, maxY: 200 };
+        this._mapSkyAoCache.set(mapKey, entry);
+        fetch(`MapsStaticobjects/${mapKey}/${mapKey}_sky_ao.json?v=1.0`, { cache: "no-cache" })
+            .then((r) => r.ok ? r.json() : null)
+            .then((meta) => {
+                if (!meta || !meta.halfMap) return;
+                entry.halfMap = Number(meta.halfMap) || 1024;
+                entry.minY = Number(meta.minY) || 0;
+                entry.maxY = Number(meta.maxY) || 200;
+                const img = new Image();
+                img.onload = () => {
+                    const glNow = (typeof renderer3d !== "undefined" && renderer3d) ? renderer3d.gl : null;
+                    if (!glNow) return;
+                    const tex = glNow.createTexture();
+                    glNow.bindTexture(glNow.TEXTURE_2D, tex);
+                    glNow.pixelStorei(glNow.UNPACK_FLIP_Y_WEBGL, false);
+                    glNow.texImage2D(glNow.TEXTURE_2D, 0, glNow.RGBA, glNow.RGBA, glNow.UNSIGNED_BYTE, img);
+                    glNow.texParameteri(glNow.TEXTURE_2D, glNow.TEXTURE_MIN_FILTER, glNow.LINEAR);
+                    glNow.texParameteri(glNow.TEXTURE_2D, glNow.TEXTURE_MAG_FILTER, glNow.LINEAR);
+                    glNow.texParameteri(glNow.TEXTURE_2D, glNow.TEXTURE_WRAP_S, glNow.CLAMP_TO_EDGE);
+                    glNow.texParameteri(glNow.TEXTURE_2D, glNow.TEXTURE_WRAP_T, glNow.CLAMP_TO_EDGE);
+                    glNow.bindTexture(glNow.TEXTURE_2D, null);
+                    entry.tex = tex;
+                    entry.ready = true;
+                    if (typeof requestUpdate === "function") requestUpdate();
+                };
+                img.src = `MapsStaticobjects/${mapKey}/${mapKey}_sky_ao.webp?v=1.0`;
+            })
+            .catch(() => {});
+        return entry;
     }
 
     drawShadowPass(lightViewProj) {
@@ -3228,10 +4551,18 @@ ${lodFadeBlock}
         }
         const useInstancedTex = !!(anyTexEnabled && texEntry && texEntry.ready && texEntry.vao && texEntry.instanceCount > 0 && this.shadowInstOpaqueProgram);
 
-        // 1. Solid fallback/untextured chunks
+        // 1. Solid fallback/untextured chunks (spatially culled to the directional shadow ortho box!)
         const activeTreeChunks = useInstancedTex ? texEntry.fallbackTreeChunks : this.treeChunks;
         const activeStructChunks = useInstancedTex ? texEntry.fallbackChunks : this.structChunks;
         if (this.shadowSolidProgram && ((activeTreeChunks && activeTreeChunks.length > 0) || (activeStructChunks && activeStructChunks.length > 0))) {
+            const sfx = (typeof renderer3d.shadowFocusX === "number") ? renderer3d.shadowFocusX : renderer3d.cameraPos[0];
+            const sfz = (typeof renderer3d.shadowFocusZ === "number") ? renderer3d.shadowFocusZ : renderer3d.cameraPos[2];
+            const sRad = ((typeof renderer3d.shadowHalfExtent === "number") ? renderer3d.shadowHalfExtent : 240.0) + 45.0;
+            const sMinX = sfx - sRad, sMaxX = sfx + sRad;
+            const sMinZ = sfz - sRad, sMaxZ = sfz + sRad;
+            const cam = renderer3d.cameraPos;
+            const shadowLod1Sq = 175.0 * 175.0;
+
             const sp = this.shadowSolidProgram;
             gl.useProgram(sp.program);
             gl.uniformMatrix4fv(sp.uLightSpaceMatrix, false, lightViewProj);
@@ -3241,11 +4572,20 @@ ${lodFadeBlock}
                 for (let c = 0; c < list.length; c++) {
                     const chunk = list[c];
                     if (!chunk || chunk.indexCount === 0) continue;
-                    gl.bindBuffer(gl.ARRAY_BUFFER, chunk.vertexBuffer);
+                    if (chunk.minX !== undefined && (chunk.maxX < sMinX || chunk.minX > sMaxX || chunk.maxZ < sMinZ || chunk.minZ > sMaxZ)) {
+                        continue;
+                    }
+                    let useLod1 = false;
+                    if (chunk.lod1IndexCount > 0 && chunk.minX !== undefined) {
+                        const dx = Math.max(0.0, Math.max(chunk.minX - cam[0], cam[0] - chunk.maxX));
+                        const dz = Math.max(0.0, Math.max(chunk.minZ - cam[2], cam[2] - chunk.maxZ));
+                        if (dx * dx + dz * dz > shadowLod1Sq) useLod1 = true;
+                    }
+                    gl.bindBuffer(gl.ARRAY_BUFFER, useLod1 ? chunk.lod1VertexBuffer : chunk.vertexBuffer);
                     gl.enableVertexAttribArray(sp.aPos);
                     gl.vertexAttribPointer(sp.aPos, 3, gl.FLOAT, false, stride, 0);
-                    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, chunk.indexBuffer);
-                    gl.drawElements(gl.TRIANGLES, chunk.indexCount, gl.UNSIGNED_INT, 0);
+                    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, useLod1 ? chunk.lod1IndexBuffer : chunk.indexBuffer);
+                    gl.drawElements(gl.TRIANGLES, useLod1 ? chunk.lod1IndexCount : chunk.indexCount, gl.UNSIGNED_INT, 0);
                 }
             };
             drawSolidList(activeTreeChunks);
@@ -3338,15 +4678,27 @@ ${lodFadeBlock}
         }
     }
 
-    drawDepth(aPosLoc) {
+    drawDepth(aPosLoc, eyeViewProj = null, eyeX = 0, eyeY = 0, eyeZ = 0, maxDist = 0) {
         if (!this.hasGeometry) return;
         const gl = renderer3d.gl;
         const stride = 10 * 4; // 40 bytes: pos at offset 0
+
+        let planes = null;
+        if (eyeViewProj) {
+            if (!this._depthFrustumPlanes) this._depthFrustumPlanes = new Float32Array(24);
+            this._extractPlanesFromVP(eyeViewProj, this._depthFrustumPlanes);
+            planes = this._depthFrustumPlanes;
+        }
+        const useRange = maxDist > 0;
+        const maxDistSq = (maxDist + 24.0) * (maxDist + 24.0);
 
         if (this.chunks) {
             for (let c = 0; c < this.chunks.length; c++) {
                 const chunk = this.chunks[c];
                 if (!chunk || chunk.indexCount === 0) continue;
+                if ((planes || useRange) && !this._isChunkAabbVisible(chunk, planes, useRange, eyeX, eyeY, eyeZ, maxDistSq)) {
+                    continue;
+                }
 
                 gl.bindBuffer(gl.ARRAY_BUFFER, chunk.vertexBuffer);
                 gl.enableVertexAttribArray(aPosLoc);

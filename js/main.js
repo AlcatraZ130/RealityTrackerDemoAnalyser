@@ -157,7 +157,7 @@ function update() {
 		console.error("Crash in update loop:", e);
 	}
 
-	if (animations.animationsPlaying() || isPlaying)
+	if (animations.animationsPlaying() || isPlaying || (typeof window !== "undefined" && window.RTS_ACTIVE))
 		requestUpdate();
 
 	if (!updateRequested)
@@ -182,6 +182,12 @@ function _getCurrentTickDurationSec()
 
 function updateLogic(frameTime)
 {
+	if (typeof window !== "undefined" && window.RTS_ACTIVE) {
+		if (window.rtsEngine && typeof window.rtsEngine.step === "function") {
+			window.rtsEngine.step(frameTime);
+		}
+		return;
+	}
 	if (!isPlaying)
 		return;
 
@@ -189,6 +195,7 @@ function updateLogic(frameTime)
 	const safeFrameTime = Math.min(0.1, Math.max(0.0, frameTime || 0.0));
 	let budgetSec = safeFrameTime * playSpeed;
 	let safetyIters = 0;
+	const prevTick = (typeof Tick_Current !== "undefined") ? Tick_Current : -1;
 
 	// Advance playback in EXACT real game seconds across variable-duration server ticks (0.28s / 0.32s / 0.36s ...)
 	// Guarantees d(curTime)/d(wallTime) === playSpeed identically with zero tick-boundary slowdowns or hitches!
@@ -244,14 +251,17 @@ function updateLogic(frameTime)
 		}
 	}
 
-	if (typeof updateAllPlayersFocusTracking === "function") {
-		updateAllPlayersFocusTracking();
-	}
-	if (typeof updateSelectionSpeedAcousticLabel === "function") {
-		updateSelectionSpeedAcousticLabel();
-	}
-	if (typeof playerRow_UpdateAll === "function") {
-		playerRow_UpdateAll();
+	const tickChanged = (typeof Tick_Current === "undefined") || (Tick_Current !== prevTick);
+	if (tickChanged) {
+		if (typeof updateAllPlayersFocusTracking === "function") {
+			updateAllPlayersFocusTracking();
+		}
+		if (typeof updateSelectionSpeedAcousticLabel === "function") {
+			updateSelectionSpeedAcousticLabel();
+		}
+		if (typeof playerRow_UpdateAll === "function") {
+			playerRow_UpdateAll();
+		}
 	}
 	if (typeof analyserTimeline !== "undefined") {
 		analyserTimeline.draw();
@@ -350,6 +360,10 @@ function isTextInputElement(target)
 
 function onKeyDown(e)
 {
+	if (typeof window !== "undefined" && window.RTS_ACTIVE) return;
+	if (typeof window !== "undefined" && window.rtsUI && typeof window.rtsUI.isSuppressingDemoHotkeys === "function" && window.rtsUI.isSuppressingDemoHotkeys()) {
+		return;
+	}
 	// If a <select> dropdown still holds focus when pressing camera/nav keys, release focus automatically
 	if (e.target && e.target.tagName === "SELECT") {
 		const k = e.which;
@@ -566,7 +580,7 @@ function set3dAntiAliasing(val) {
 }
 
 function setSsaoQuality(val) {
-	const idx = Math.max(0, Math.min(2, parseInt(val, 10) || 0));
+	const idx = Math.max(0, Math.min(3, parseInt(val, 10) || 0));
 	window.options_3dSsaoQuality = idx;
 	try {
 		if (typeof localStorage !== "undefined") {
@@ -585,9 +599,9 @@ function setSsaoQuality(val) {
 function updateSsaoQualityLabel() {
 	const lbl = document.getElementById("lblSsaoQualVal");
 	if (!lbl) return;
-	const idx = Math.max(0, Math.min(2, parseInt(window.options_3dSsaoQuality, 10) || 0));
-	const names = ["Fast", "Balanced", "High"];
-	const colors = ["#90caf9", "#76ff03", "#ffb74d"];
+	const idx = Math.max(0, Math.min(3, parseInt(window.options_3dSsaoQuality, 10) || 0));
+	const names = ["Fast", "Balanced", "High", "Ultra"];
+	const colors = ["#90caf9", "#76ff03", "#ffb74d", "#ce93d8"];
 	lbl.textContent = names[idx] || "Balanced";
 	lbl.style.color = colors[idx] || "#76ff03";
 }

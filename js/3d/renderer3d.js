@@ -68,13 +68,13 @@ class Renderer3d extends Initializable {
         if (!this.canvas) return false;
 
         const gl = this.canvas.getContext("webgl2", {
-            alpha: true,
+            alpha: false,
             depth: true,
             stencil: false,
-            antialias: true,
+            antialias: false,
             powerPreference: "high-performance",
             premultipliedAlpha: false,
-            preserveDrawingBuffer: true
+            preserveDrawingBuffer: false
         });
 
         if (gl === null) {
@@ -330,11 +330,35 @@ class Renderer3d extends Initializable {
     }
 
     getCamNear() {
-        return this.isFirstPersonActive() ? 0.10 : 0.25;
+        const curFov = (typeof this.fov === "number" && this.fov > 0.5) ? this.fov : 60.0;
+        if (this.isFirstPersonActive()) {
+            if (curFov < 48.0) {
+                return Math.min(0.45, Math.max(0.10, 0.10 * (60.0 / Math.max(4.0, curFov))));
+            }
+            return 0.10;
+        }
+        let groundY = 0.0;
+        if (typeof heightmap !== "undefined" && heightmap && heightmap.initialized) {
+            const h = heightmap.getHeightFromCoords(this.cameraPos[0], -this.cameraPos[2]);
+            if (Number.isFinite(h)) groundY = h;
+        }
+        const camAbove = Math.max(0.0, this.cameraPos[1] - groundY);
+        if (this.isTopDown) {
+            return Math.max(0.5, Math.min(45.0, (camAbove - 40.0) * 0.45));
+        }
+        const altNear = Math.max(0.25, Math.min(4.5, (camAbove - 14.0) * 0.08));
+        let zoomNear = 0.25;
+        if (curFov < 52.0) {
+            const zScale = Math.tan(30.0 * Math.PI / 180.0) / Math.max(0.015, Math.tan(curFov * 0.5 * Math.PI / 180.0));
+            const safeMax = Math.max(0.55, Math.min(10.0, camAbove * 0.38));
+            zoomNear = Math.min(safeMax, 0.35 * zScale * zScale);
+        }
+        return Math.max(altNear, zoomNear);
     }
 
     getCamFar() {
-        return 20000.0;
+        const mapSz = (typeof MapSize !== "undefined" && MapSize > 0) ? MapSize : 2048.0;
+        return Math.max(4500.0, Math.min(14000.0, mapSz * 2.15));
     }
 
     getCurrentProjectionMatrix() {
@@ -861,8 +885,15 @@ class Renderer3d extends Initializable {
     }
 
     update(frameTime) {
-        let renderNeeded = false;
         this._renderFrameStamp = (this._renderFrameStamp || 0) + 1;
+        if (typeof window !== "undefined" && window.RTS_ACTIVE) {
+            if (window.rtsCamera && typeof window.rtsCamera.update === "function") {
+                window.rtsCamera.update(frameTime);
+            }
+            requestUpdate();
+            return;
+        }
+        let renderNeeded = false;
 
         const fpvRes = this.update1PVCamera(frameTime);
         if (fpvRes && fpvRes.active) {
@@ -1147,17 +1178,29 @@ class Renderer3d extends Initializable {
         const aaMode = (typeof options_3dAntiAliasing !== "undefined") ? (parseInt(options_3dAntiAliasing, 10) || 0) : 1;
         const wantMsaa = (aaMode === 2 || aaMode === 3);
         const wantFxaa = (aaMode === 1 || aaMode === 3);
+        const wantBloom = (typeof options_3dBloom !== "undefined" && !!options_3dBloom);
+        const wantSsao = (typeof options_3dAoSsao !== "undefined" && !!options_3dAoSsao && this.ssaoInitialized && this.ssaoFboReady);
+        const weatherActive = (typeof weather3dRenderer !== "undefined" && typeof weather3dRenderer.isActiveOnCurrentMap === "function" && weather3dRenderer.isActiveOnCurrentMap());
+        const vc = this.activeVisionCone;
+        const mayHaveSelection = (typeof SelectedPlayer !== "undefined" && SelectedPlayer != -1) ||
+                                 (typeof SelectedVehicle !== "undefined" && SelectedVehicle != -1);
         if (wantMsaa) {
             this._ensureMsaaFbo(this.canvas.width, this.canvas.height);
         }
         const useMsaa = wantMsaa && this.msaaReady;
 
-        // 1. Pass 0: Render 3D Scene into MSAA FBO (if enabled) or Scene FBO (Color + Selection Mask MRT + Depth)
-        gl.bindFramebuffer(gl.FRAMEBUFFER, useMsaa ? this.sceneMsaaFbo : this.sceneFbo);
+        // Direct-to-screen fast path: bypass sceneFbo + fullscreen composite when no post-FX/fog/outline/weather need offscreen textures
+        const useDirectScreen = !useMsaa && !wantSsao && !wantBloom && !wantFxaa && !vc && !mayHaveSelection && !useFog && !weatherActive;
+        const useSelMrt = !useDirectScreen && this.selectionFboReady && mayHaveSelection;
+
+        // 1. Pass 0: Render 3D Scene directly to screen (fast path), MSAA FBO, or Scene FBO
+        gl.bindFramebuffer(gl.FRAMEBUFFER, useDirectScreen ? null : (useMsaa ? this.sceneMsaaFbo : this.sceneFbo));
         gl.viewport(0, 0, this.canvas.width, this.canvas.height);
 
-        if (this.selectionFboReady) {
+        if (useSelMrt) {
             gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+        } else if (!useDirectScreen) {
+            gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
         }
         if (fogCfg) {
             gl.clearColor(fogCfg.fogColor[0], fogCfg.fogColor[1], fogCfg.fogColor[2], 1.0);
@@ -1170,7 +1213,7 @@ class Renderer3d extends Initializable {
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        if (this.selectionFboReady) {
+        if (useSelMrt) {
             if (!this._clearZeroVec) this._clearZeroVec = new Float32Array([0.0, 0.0, 0.0, 0.0]);
             gl.clearBufferfv(gl.COLOR, 1, this._clearZeroVec);
             gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
@@ -1187,14 +1230,14 @@ class Renderer3d extends Initializable {
             building3dRenderer.draw();
         }
         if (typeof entities3dRenderer !== "undefined" && entities3dRenderer.initialized) {
-            if (this.selectionFboReady) {
+            if (useSelMrt) {
                 gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
             }
             gl.disable(gl.BLEND);
             entities3dRenderer.draw();
             gl.enable(gl.BLEND);
             gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-            if (this.selectionFboReady) {
+            if (useSelMrt) {
                 gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
             }
         }
@@ -1209,76 +1252,85 @@ class Renderer3d extends Initializable {
         }
         geometry2dRenderer.draw();
 
-        const hasOutline = !!(this.selectionFboReady && typeof entities3dRenderer !== "undefined" && entities3dRenderer.initialized && entities3dRenderer.hasSelection);
+        if (useDirectScreen) {
+            // Hardware depth buffer on default framebuffer is live -> smoke & afterburners use hardware DEPTH_TEST directly!
+            const savedDepthTex = this.sceneDepthTex;
+            this.sceneDepthTex = null;
+            if (typeof smoke3dRenderer !== "undefined" && smoke3dRenderer.initialized) {
+                smoke3dRenderer.draw(false, null, fogOrigin);
+            }
+            if (typeof entities3dRenderer !== "undefined" && entities3dRenderer.initialized && typeof entities3dRenderer.drawAfterburnersPass === "function") {
+                entities3dRenderer.drawAfterburnersPass();
+            }
+            this.sceneDepthTex = savedDepthTex;
+        } else {
+            const hasOutline = !!(useSelMrt && typeof entities3dRenderer !== "undefined" && entities3dRenderer.initialized && entities3dRenderer.hasSelection);
 
-        // 1b. Resolve MSAA renderbuffers into sceneFbo textures before SSAO & post-processing
-        if (useMsaa) {
-            this._resolveMsaaToSceneFbo(hasOutline);
-        }
+            // 1b. Resolve MSAA renderbuffers into sceneFbo textures before SSAO & post-processing
+            if (useMsaa) {
+                this._resolveMsaaToSceneFbo(hasOutline);
+            }
 
-        // 2. Pass 1: Soldier Eye Depth Pre-Pass (if vision cone active & respects LOS)
-        const vc = this.activeVisionCone;
-        if (vc && vc.respect) {
-            this._renderSoldierEyeDepth(vc.eyeX, vc.eyeY, vc.eyeZ, vc.rotDeg, vc.range, vc.coneAngle);
-        }
+            // 2. Pass 1: Soldier Eye Depth Pre-Pass (if vision cone active & respects LOS)
+            if (vc && vc.respect) {
+                this._renderSoldierEyeDepth(vc.eyeX, vc.eyeY, vc.eyeZ, vc.rotDeg, vc.range, vc.coneAngle);
+            }
 
-        // 2b. Optional SSAO + Bilateral Blur Pass (uses sceneDepthTex)
-        const useSsao = this._renderSsaoPass();
+            // 2b. Optional SSAO + Bilateral Blur Pass (uses sceneDepthTex)
+            const useSsao = this._renderSsaoPass();
 
-        // 3. Pass 2: Fullscreen Post-Process (SSAO + Volumetric Cone + Selection Outline)
-        //    If Bloom or FXAA is active, render into postFbo first.
-        const wantBloom = (typeof options_3dBloom !== "undefined" && !!options_3dBloom);
-        if (wantFxaa || wantBloom) {
-            this._ensurePostFbo(this.canvas.width, this.canvas.height);
-        }
-        if (wantBloom) {
-            this._ensureBloomFbos(this.canvas.width, this.canvas.height);
-        }
-        const useBloom = wantBloom && this.postFboReady && this.bloomFboReady && !!this.bloomCompositeProgram;
-        const useFxaa = wantFxaa && this.postFboReady && !!this.fxaaProgram;
-        const usePostFbo = useBloom || useFxaa;
+            // 3. Pass 2: Fullscreen Post-Process (SSAO + Volumetric Cone + Selection Outline)
+            //    If Bloom or FXAA is active, render into postFbo first.
+            if (wantFxaa || wantBloom) {
+                this._ensurePostFbo(this.canvas.width, this.canvas.height);
+            }
+            if (wantBloom) {
+                this._ensureBloomFbos(this.canvas.width, this.canvas.height);
+            }
+            const useBloom = wantBloom && this.postFboReady && this.bloomFboReady && !!this.bloomCompositeProgram;
+            const useFxaa = wantFxaa && this.postFboReady && !!this.fxaaProgram;
+            const usePostFbo = useBloom || useFxaa;
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, usePostFbo ? this.postFbo : null);
-        gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-        gl.disable(gl.DEPTH_TEST);
-        gl.disable(gl.BLEND);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, usePostFbo ? this.postFbo : null);
+            gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+            gl.disable(gl.DEPTH_TEST);
+            gl.disable(gl.BLEND);
 
-        this._renderFullscreenVolumetricPass(vc, hasOutline, useSsao, useFog, fogCfg, fogOrigin);
+            this._renderFullscreenVolumetricPass(vc, hasOutline, useSsao, useFog, fogCfg, fogOrigin);
 
-        // 3b. Volumetric 3D Smoke Screens rendered AFTER SSAO (soft-particle depth tested against sceneDepthTex)
-        //     Eliminates SSAO bleed-through behind transparent smoke and blends smoothly with terrain/walls.
-        if (typeof smoke3dRenderer !== "undefined" && smoke3dRenderer.initialized) {
-            smoke3dRenderer.draw(useFog, fogCfg, fogOrigin);
-        }
+            // 3b. Volumetric 3D Smoke Screens rendered AFTER SSAO (soft-particle depth tested against sceneDepthTex)
+            if (typeof smoke3dRenderer !== "undefined" && smoke3dRenderer.initialized) {
+                smoke3dRenderer.draw(useFog, fogCfg, fogOrigin);
+            }
 
-        // 3c. Additive Jet Afterburner Plumes (rendered post-SSAO so additive glow is crisp and unclipped by MRT)
-        if (typeof entities3dRenderer !== "undefined" && entities3dRenderer.initialized && typeof entities3dRenderer.drawAfterburnersPass === "function") {
-            entities3dRenderer.drawAfterburnersPass();
-        }
+            // 3c. Additive Jet Afterburner Plumes (rendered post-SSAO so additive glow is crisp and unclipped by MRT)
+            if (typeof entities3dRenderer !== "undefined" && entities3dRenderer.initialized && typeof entities3dRenderer.drawAfterburnersPass === "function") {
+                entities3dRenderer.drawAfterburnersPass();
+            }
 
-        // 3d. Optional PR Weather Particles (Rain / Snow / Desert Dust)
-        if (typeof weather3dRenderer !== "undefined" && weather3dRenderer.initialized) {
-            weather3dRenderer.draw();
-        }
+            // 3d. Optional PR Weather Particles (Rain / Snow / Desert Dust)
+            if (typeof weather3dRenderer !== "undefined" && weather3dRenderer.initialized) {
+                weather3dRenderer.draw();
+            }
 
-        // 3e. Optional PR Selective Bloom + Atmospheric Sun Glare + Subtle Tone Mapping (PostProduction_nv3x.fx)
-        let finalColorTex = this.postColorTex;
-        if (useBloom) {
-            const bloomTargetFbo = (useFxaa && this.bloomOutFbo) ? this.bloomOutFbo : null;
-            this._renderBloomPass(bloomTargetFbo);
-            if (useFxaa && this.bloomOutTex) {
-                finalColorTex = this.bloomOutTex;
+            // 3e. Optional PR Selective Bloom + Atmospheric Sun Glare + Subtle Tone Mapping (PostProduction_nv3x.fx)
+            let finalColorTex = this.postColorTex;
+            if (useBloom) {
+                const bloomTargetFbo = (useFxaa && this.bloomOutFbo) ? this.bloomOutFbo : null;
+                this._renderBloomPass(bloomTargetFbo);
+                if (useFxaa && this.bloomOutTex) {
+                    finalColorTex = this.bloomOutTex;
+                }
+            }
+
+            if (useFxaa) {
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+                this._renderFxaaPass(finalColorTex);
             }
         }
 
-        if (useFxaa) {
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-            this._renderFxaaPass(finalColorTex);
-        }
-
         // Keep wind & weather shaders animating smoothly even while demo playback is paused
-        const weatherActive = (typeof weather3dRenderer !== "undefined" && typeof weather3dRenderer.isActiveOnCurrentMap === "function" && weather3dRenderer.isActiveOnCurrentMap());
         const envAnimOn = ((typeof options_3dWind !== "undefined" && !!options_3dWind) || weatherActive);
         if (envAnimOn && (typeof isPlaying === "undefined" || !isPlaying) && !this._envAnimPending) {
             this._envAnimPending = true;
@@ -1469,14 +1521,14 @@ class Renderer3d extends Initializable {
         gl.uniformMatrix4fv(this.vision_uEyeViewProj, false, eyeViewProj);
         gl.uniform1f(this.vision_uFar, far);
 
-        // Draw Terrain
+        // Draw Terrain (frustum + range culled against soldier eye cone)
         if (typeof terrainRenderer !== "undefined" && terrainRenderer.initialized) {
-            terrainRenderer.drawDepth(this.vision_aPosition);
+            terrainRenderer.drawDepth(this.vision_aPosition, eyeViewProj, glEyeX, glEyeY, glEyeZ, far);
         }
 
-        // Draw 3D Buildings, Bunkers & Static Trees
+        // Draw 3D Buildings, Bunkers & Static Trees (frustum + range culled against soldier eye cone)
         if (typeof building3dRenderer !== "undefined" && building3dRenderer.initialized) {
-            building3dRenderer.drawDepth(this.vision_aPosition);
+            building3dRenderer.drawDepth(this.vision_aPosition, eyeViewProj, glEyeX, glEyeY, glEyeZ, far);
         }
 
         // Read pixels
@@ -2290,10 +2342,10 @@ class Renderer3d extends Initializable {
         }
         const camAboveGround = Math.max(2.0, camY - groundY);
 
-        // Center orthographic box ahead of camera (or directly beneath in top-down)
+        // Center orthographic shadow box ahead of camera (covers buildings, trees, and moving entities)
         const forward = this.getCameraForward();
         const horizLen = Math.hypot(forward[0], forward[2]);
-        const lookAhead = this.isTopDown ? 0.0 : Math.min(85.0, Math.max(20.0, camAboveGround * 0.7));
+        const lookAhead = this.isTopDown ? 0.0 : Math.min(115.0, Math.max(24.0, camAboveGround * 0.85));
         let focusX = camX + (horizLen > 0.05 ? (forward[0] / horizLen) * lookAhead : 0.0);
         let focusZ = camZ + (horizLen > 0.05 ? (forward[2] / horizLen) * lookAhead : 0.0);
         let focusY = groundY;
@@ -2302,12 +2354,11 @@ class Renderer3d extends Initializable {
             if (Number.isFinite(fh)) focusY = fh;
         }
 
-        // Half-extent in meters: ~115m close up (~11cm/texel) up to ~240m when high up
-        const halfExtent = Math.max(115.0, Math.min(240.0, 105.0 + camAboveGround * 0.55));
+        const halfExtent = Math.max(105.0, Math.min(255.0, 95.0 + camAboveGround * 0.72));
         this.shadowFocusX = focusX;
         this.shadowFocusZ = focusZ;
         this.shadowHalfExtent = halfExtent;
-        const lightDist = 310.0;
+        const lightDist = 280.0;
 
         const up = (Math.abs(sunDir[1]) > 0.97) ? [0, 0, 1] : [0, 1, 0];
         const tempEye = [focusX + sunDir[0] * lightDist, focusY + sunDir[1] * lightDist, focusZ + sunDir[2] * lightDist];
@@ -2324,7 +2375,7 @@ class Renderer3d extends Initializable {
             mat4.create(),
             -halfExtent + snapX, halfExtent + snapX,
             -halfExtent + snapY, halfExtent + snapY,
-            1.0, 620.0
+            1.0, 560.0
         );
         mat4.multiply(this.lightViewProjMatrix, lightProj, lightView);
 
@@ -2336,7 +2387,7 @@ class Renderer3d extends Initializable {
         gl.depthMask(true);
         gl.disable(gl.BLEND);
         gl.enable(gl.POLYGON_OFFSET_FILL);
-        gl.polygonOffset(1.4, 2.0);
+        gl.polygonOffset(1.8, 1.8);
         gl.clearDepth(1.0);
         gl.clear(gl.DEPTH_BUFFER_BIT);
 
@@ -2374,9 +2425,9 @@ class Renderer3d extends Initializable {
             }
         `;
 
-        this.ssaoQuality = (typeof options_3dSsaoQuality !== "undefined") ? Math.max(0, Math.min(2, parseInt(options_3dSsaoQuality, 10) || 1)) : 1;
+        this.ssaoQuality = (typeof options_3dSsaoQuality !== "undefined") ? Math.max(0, Math.min(3, parseInt(options_3dSsaoQuality, 10) || 1)) : 1;
 
-        // Screen-Space Ambient Occlusion (configurable 12-tap or 20-tap crisp contact hemisphere)
+        // Screen-Space Ambient Occlusion (12-tap Fast/Balanced, 20-tap High, 32-tap Ultra; anti-shimmer smooth ramp + 4x4 Bayer rotation)
         const ssaoFs = `#version 300 es
             precision highp float;
             in vec2 v_uv;
@@ -2404,7 +2455,9 @@ class Renderer3d extends Initializable {
 
                 vec3 viewPos = getViewPos(v_uv);
                 float dist = -viewPos.z;
-                float distFade = 1.0 - smoothstep(140.0, 290.0, dist);
+                float fadeEnd = (u_ssaoQuality >= 3) ? 350.0 : 290.0;
+                float fadeStart = (u_ssaoQuality >= 3) ? 180.0 : 140.0;
+                float distFade = 1.0 - smoothstep(fadeStart, fadeEnd, dist);
                 if (distFade <= 0.0050974) {
                     fragColor = vec4(1.0);
                     return;
@@ -2420,47 +2473,63 @@ class Renderer3d extends Initializable {
                 vec3 dpdy = (abs(posU.z - viewPos.z) < abs(viewPos.z - posD.z)) ? (posU - viewPos) : (viewPos - posD);
                 vec3 normal = normalize(cross(dpdx, dpdy));
 
-                // Interleaved gradient noise rotation (cleaner than sin-hash, far less speckle)
-                float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-                float ang = ign * 6.2831853;
+                // Stable 4x4 Bayer tiled rotation: every 4x4 neighborhood contains all 16 evenly spaced angles,
+                // so the bilateral blur cancels rotation variance and eliminates camera-movement shimmer!
+                ivec2 bp = ivec2(gl_FragCoord.xy) & 3;
+                int bxm = bp.x ^ bp.y;
+                int bIdx = ((bp.y & 1) << 3) | ((bxm & 1) << 2) | (bp.y & 2) | ((bxm & 2) >> 1);
+                float ang = (float(bIdx) + 0.5) * (6.2831853 / 16.0);
                 vec3 randVec = vec3(cos(ang), sin(ang), 0.0);
                 vec3 tangent = normalize(randVec - normal * dot(randVec, normal));
                 vec3 bitangent = cross(normal, tangent);
                 mat3 TBN = mat3(tangent, bitangent, normal);
 
-                // Tighter contact radius in Balanced/High to eliminate soft diffused halos
-                float baseRad = (u_ssaoQuality == 0) ? 0.72 : (u_ssaoQuality == 1 ? 0.48 : 0.42);
-                float radSlope = (u_ssaoQuality == 0) ? 0.011 : 0.0085;
-                float radius = clamp(baseRad + dist * radSlope, baseRad, 2.2);
-                float bias = 0.032 + dist * 0.0007;
+                // Tighter contact radius in Balanced/High/Ultra to eliminate soft diffused halos
+                float baseRad = (u_ssaoQuality == 0) ? 0.72 : (u_ssaoQuality == 1 ? 0.48 : (u_ssaoQuality == 2 ? 0.44 : 0.56));
+                float radSlope = (u_ssaoQuality == 0) ? 0.011 : ((u_ssaoQuality >= 3) ? 0.0095 : 0.0085);
+                float maxRad = (u_ssaoQuality >= 3) ? 2.65 : 2.2;
+                float radius = clamp(baseRad + dist * radSlope, baseRad, maxRad);
+                float bias = 0.028 + dist * 0.00065;
 
-                // 20 well-distributed hemisphere offsets (first 12 used for Fast/Balanced, all 20 for High)
-                const vec3 KERNEL[20] = vec3[20](
+                // 32 well-distributed golden-spiral hemisphere offsets (12 Fast/Bal, 20 High, 32 Ultra)
+                const vec3 KERNEL[32] = vec3[32](
                     vec3( 0.11747,  0.07692, 0.14474),
-                    vec3(-0.16,  0.12, 0.18),
-                    vec3( 0.08, -0.20, 0.17),
-                    vec3(-0.15, -0.18, 0.28),
+                    vec3(-0.16000,  0.12000, 0.18000),
+                    vec3( 0.08000, -0.20000, 0.17000),
+                    vec3(-0.15000, -0.18000, 0.28000),
                     vec3( 0.30591,  0.10775, 0.22408),
-                    vec3(-0.28,  0.24, 0.34),
-                    vec3( 0.19,  0.38, 0.26),
-                    vec3(-0.40, -0.12, 0.30),
-                    vec3( 0.48, -0.28, 0.42),
+                    vec3(-0.28000,  0.24000, 0.34000),
+                    vec3( 0.19000,  0.38000, 0.26000),
+                    vec3(-0.40000, -0.12000, 0.30000),
+                    vec3( 0.48000, -0.28000, 0.42000),
                     vec3(-0.11851,  0.54663, 0.38775),
-                    vec3( 0.36,  0.46, 0.50),
-                    vec3(-0.48, -0.40, 0.46),
-                    vec3( 0.04,  0.25, 0.12),
-                    vec3(-0.24, -0.04, 0.16),
-                    vec3( 0.26, -0.14, 0.24),
-                    vec3(-0.08,  0.32, 0.29),
+                    vec3( 0.36000,  0.46000, 0.50000),
+                    vec3(-0.48000, -0.40000, 0.46000),
+                    vec3( 0.04000,  0.25000, 0.12000),
+                    vec3(-0.24000, -0.04000, 0.16000),
+                    vec3( 0.26000, -0.14000, 0.24000),
+                    vec3(-0.08000,  0.32000, 0.29000),
                     vec3( 0.52131,  0.18471, 0.36935),
-                    vec3(-0.44,  0.36, 0.44),
-                    vec3( 0.16, -0.52, 0.48),
-                    vec3(-0.28, -0.50, 0.54)
+                    vec3(-0.44000,  0.36000, 0.44000),
+                    vec3( 0.16000, -0.52000, 0.48000),
+                    vec3(-0.28000, -0.50000, 0.54000),
+                    vec3( 0.09500,  0.09500, 0.08500),
+                    vec3(-0.11000,  0.03000, 0.10500),
+                    vec3( 0.03000, -0.12500, 0.11500),
+                    vec3(-0.07000, -0.14000, 0.15000),
+                    vec3( 0.21000,  0.22000, 0.19000),
+                    vec3(-0.23000,  0.19000, 0.21000),
+                    vec3( 0.34000, -0.06000, 0.27000),
+                    vec3(-0.33000, -0.25000, 0.31000),
+                    vec3( 0.14000,  0.49000, 0.35000),
+                    vec3(-0.56000,  0.10000, 0.40000),
+                    vec3( 0.46000,  0.34000, 0.45000),
+                    vec3(-0.18000, -0.60000, 0.52000)
                 );
 
-                int sampleCount = (u_ssaoQuality >= 2) ? 20 : 12;
+                int sampleCount = (u_ssaoQuality >= 3) ? 32 : ((u_ssaoQuality == 2) ? 20 : 12);
                 float occlusion = 0.0;
-                for (int i = 0; i < 20; i++) {
+                for (int i = 0; i < 32; i++) {
                     if (i >= sampleCount) break;
                     vec3 samplePos = viewPos + (TBN * KERNEL[i]) * radius;
                     vec4 offset = u_proj * vec4(samplePos, 1.0);
@@ -2470,16 +2539,19 @@ class Renderer3d extends Initializable {
                     float sampleZ = getViewPos(sUv).z;
                     float dz = abs(viewPos.z - sampleZ);
                     float rangeCheck = smoothstep(0.0, 1.0, radius / max(dz, 0.001));
-                    occlusion += (sampleZ >= samplePos.z + bias ? 1.0 : 0.0) * rangeCheck;
+                    // Smooth ramp instead of hard binary step eliminates flickering when moving the camera!
+                    float occStep = smoothstep(bias * 0.45, bias * 2.4, sampleZ - samplePos.z);
+                    occlusion += occStep * rangeCheck;
                 }
 
                 float ao = 1.0 - (occlusion / float(sampleCount)) * distFade;
-                ao = pow(clamp(ao, 0.0, 1.0), (u_ssaoQuality == 0) ? 1.35 : 1.45);
+                float aoPow = (u_ssaoQuality == 0) ? 1.35 : ((u_ssaoQuality >= 3) ? 1.62 : 1.48);
+                ao = pow(clamp(ao, 0.0, 1.0), aoPow);
                 fragColor = vec4(ao, ao, ao, 1.0);
             }
         `;
 
-        // 3x3 Sharp Depth-Aware Bilateral Blur
+        // Depth-Aware Bilateral Blur (3x3 for Fast/Bal/High, 5x5 for Ultra -> zero camera shimmer!)
         const blurFs = `#version 300 es
             precision highp float;
             in vec2 v_uv;
@@ -2491,6 +2563,7 @@ class Renderer3d extends Initializable {
             uniform float u_camNear;
             uniform float u_camFar;
             uniform float u_depthSharpness;
+            uniform int u_blurRadius;
 
             float linDepth(vec2 uv) {
                 float z = texture(u_depthTex, uv).r * 2.0 - 1.0;
@@ -2501,12 +2574,16 @@ class Renderer3d extends Initializable {
                 float centerD = linDepth(v_uv);
                 float sum = 0.0;
                 float wSum = 0.0;
-                for (int x = -1; x <= 1; x++) {
-                    for (int y = -1; y <= 1; y++) {
+                int rad = (u_blurRadius >= 2) ? 2 : 1;
+                for (int x = -2; x <= 2; x++) {
+                    if (abs(x) > rad) continue;
+                    for (int y = -2; y <= 2; y++) {
+                        if (abs(y) > rad) continue;
                         vec2 uv = v_uv + vec2(float(x), float(y)) * u_texelSize;
                         float s = texture(u_ssaoRawTex, uv).r;
                         float d = linDepth(uv);
-                        float spatial = (x == 0 && y == 0) ? 1.6 : ((x == 0 || y == 0) ? 1.0 : 0.7);
+                        float d2 = float(x * x + y * y);
+                        float spatial = exp(-d2 * ((rad >= 2) ? 0.28 : 0.42));
                         float dw = spatial * exp(-abs(centerD - d) * u_depthSharpness);
                         sum += s * dw;
                         wSum += dw;
@@ -2541,6 +2618,7 @@ class Renderer3d extends Initializable {
         this.ssaoBlur_uCamNear = gl.getUniformLocation(this.ssaoBlurProgram, "u_camNear");
         this.ssaoBlur_uCamFar = gl.getUniformLocation(this.ssaoBlurProgram, "u_camFar");
         this.ssaoBlur_uDepthSharpness = gl.getUniformLocation(this.ssaoBlurProgram, "u_depthSharpness");
+        this.ssaoBlur_uBlurRadius = gl.getUniformLocation(this.ssaoBlurProgram, "u_blurRadius");
 
         this.ssaoRawFbo = gl.createFramebuffer();
         this.ssaoRawTex = gl.createTexture();
@@ -2552,7 +2630,7 @@ class Renderer3d extends Initializable {
     }
 
     setSsaoQuality(qual) {
-        this.ssaoQuality = Math.max(0, Math.min(2, parseInt(qual, 10) || 0));
+        this.ssaoQuality = Math.max(0, Math.min(3, parseInt(qual, 10) || 0));
         if (this.ssaoInitialized) {
             this._resizeSsaoFbo(this.sceneFboWidth || this.canvas.width || 1280, this.sceneFboHeight || this.canvas.height || 720);
         }
@@ -2561,7 +2639,7 @@ class Renderer3d extends Initializable {
     _resizeSsaoFbo(w, h) {
         const gl = this.gl;
         if (!gl || !this.ssaoInitialized) return;
-        const qual = (typeof options_3dSsaoQuality !== "undefined") ? Math.max(0, Math.min(2, parseInt(options_3dSsaoQuality, 10) || 0)) : (this.ssaoQuality || 1);
+        const qual = (typeof options_3dSsaoQuality !== "undefined") ? Math.max(0, Math.min(3, parseInt(options_3dSsaoQuality, 10) || 0)) : (this.ssaoQuality || 1);
         this.ssaoQuality = qual;
         const div = (qual === 0) ? 2 : 1;
         const sw = Math.max(1, Math.floor(w / div));
@@ -2636,7 +2714,10 @@ class Renderer3d extends Initializable {
         gl.uniform1f(this.ssaoBlur_uCamNear, this.getCamNear());
         gl.uniform1f(this.ssaoBlur_uCamFar, this.getCamFar());
         if (this.ssaoBlur_uDepthSharpness !== null) {
-            gl.uniform1f(this.ssaoBlur_uDepthSharpness, (this.ssaoQuality === 0) ? 0.95 : 2.6);
+            gl.uniform1f(this.ssaoBlur_uDepthSharpness, (this.ssaoQuality === 0) ? 0.95 : ((this.ssaoQuality >= 3) ? 3.2 : 2.6));
+        }
+        if (this.ssaoBlur_uBlurRadius !== null) {
+            gl.uniform1i(this.ssaoBlur_uBlurRadius, (this.ssaoQuality >= 3) ? 2 : 1);
         }
         gl.enableVertexAttribArray(this.ssaoBlur_aPos);
         gl.vertexAttribPointer(this.ssaoBlur_aPos, 2, gl.FLOAT, false, 0, 0);
