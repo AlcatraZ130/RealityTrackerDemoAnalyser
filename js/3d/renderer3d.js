@@ -2342,10 +2342,10 @@ class Renderer3d extends Initializable {
         }
         const camAboveGround = Math.max(2.0, camY - groundY);
 
-        // Center orthographic shadow box ahead of camera (covers buildings, trees, and moving entities)
+        // Center tighter orthographic box ahead of camera (entities-only dynamic shadows = 2.5x-3x sharper!)
         const forward = this.getCameraForward();
         const horizLen = Math.hypot(forward[0], forward[2]);
-        const lookAhead = this.isTopDown ? 0.0 : Math.min(115.0, Math.max(24.0, camAboveGround * 0.85));
+        const lookAhead = this.isTopDown ? 0.0 : Math.min(58.0, Math.max(14.0, camAboveGround * 0.55));
         let focusX = camX + (horizLen > 0.05 ? (forward[0] / horizLen) * lookAhead : 0.0);
         let focusZ = camZ + (horizLen > 0.05 ? (forward[2] / horizLen) * lookAhead : 0.0);
         let focusY = groundY;
@@ -2354,7 +2354,8 @@ class Renderer3d extends Initializable {
             if (Number.isFinite(fh)) focusY = fh;
         }
 
-        const halfExtent = Math.max(105.0, Math.min(255.0, 95.0 + camAboveGround * 0.72));
+        // Tight half-extent for crisp soldier/vehicle shadows (~6.5cm/texel close up, ~13cm/texel high up)
+        const halfExtent = Math.max(68.0, Math.min(135.0, 58.0 + camAboveGround * 0.42));
         this.shadowFocusX = focusX;
         this.shadowFocusZ = focusZ;
         this.shadowHalfExtent = halfExtent;
@@ -2387,13 +2388,12 @@ class Renderer3d extends Initializable {
         gl.depthMask(true);
         gl.disable(gl.BLEND);
         gl.enable(gl.POLYGON_OFFSET_FILL);
-        gl.polygonOffset(1.8, 1.8);
+        gl.polygonOffset(1.05, 1.35);
         gl.clearDepth(1.0);
         gl.clear(gl.DEPTH_BUFFER_BIT);
 
-        if (typeof building3dRenderer !== "undefined" && building3dRenderer.initialized && typeof building3dRenderer.drawShadowPass === "function") {
-            building3dRenderer.drawShadowPass(this.lightViewProjMatrix);
-        }
+        // Dynamic shadows are dedicated exclusively to moving assets (infantry, vehicles, aircraft, FOBs, crates).
+        // Static structures & trees use their GPU-baked static shadows (always ON by default, zero double-shadow on terrain).
         if (typeof entities3dRenderer !== "undefined" && entities3dRenderer.initialized && typeof entities3dRenderer.drawShadowPass === "function") {
             entities3dRenderer.drawShadowPass(this.lightViewProjMatrix);
         }

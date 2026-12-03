@@ -3600,9 +3600,13 @@ ${lodFadeBlock}
         const windTime = (typeof options_3dWind !== "undefined" && !!options_3dWind) ? ((performance.now() * 0.001) % 10000.0 + 0.01) : 0.0;
         const cam = renderer3d.cameraPos;
 
-        // Dynamic-only shadows mode (zero extra VRAM for baked shadow cascades)
-        const useBakedShadows = false;
-        const useNearBakedShadows = false;
+        // Dual-Cascade Static Shadow Bake (Terrain + LOD0 Structures + Trees; ZERO double-shadow on terrain!):
+        // - Far Cascade (4096x4096): baked once per map load for all distant LODs (64 MB VRAM)
+        // - Near Cache (4096x4096, ±110m projected 55m ahead): re-baked ONLY when focus moves > 42m (0 ms/frame stationary!)
+        this._ensureBakedStaticShadows(gl, mapKey, texEntry, useInstancedTex);
+        this._ensureNearBakedStaticShadows(gl, mapKey, texEntry, useInstancedTex, cam);
+        const useBakedShadows = !!(this.bakedShadowReady && this.bakedShadowTex);
+        const useNearBakedShadows = !!(this.nearBakedShadowReady && this.nearBakedShadowTex);
         const useMapSkyAo = false;
         const skyAoEntry = null;
 
