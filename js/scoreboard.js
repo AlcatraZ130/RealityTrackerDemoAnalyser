@@ -4,6 +4,9 @@
 
 "use strict;"
 var playerRows = {}
+var _scoreboardIsOpen = false;
+var _scoreboardDirty = false;
+var _scoreboardLastAllMs = 0;
 
 $(() =>
 {
@@ -18,7 +21,17 @@ $(() =>
 		minHeight: 200,
 		minWidth: 465,
 		maxWidth: 465,
-		autoOpen: false
+		autoOpen: false,
+		open: function () {
+			_scoreboardIsOpen = true;
+			if (_scoreboardDirty) {
+				_scoreboardDirty = false;
+				playerRow_UpdateAll(true);
+			}
+		},
+		close: function () {
+			_scoreboardIsOpen = false;
+		}
 	})
 })
 
@@ -47,47 +60,67 @@ function playerRow_Create(id)
 	playerRows[id] = row
 }
 
-// Update the row with all new information
-function playerRow_Update(id)
+// Update the row with all new information (diffed to avoid redundant DOM & cloneNode churn)
+function playerRow_Update(id, force)
 {
+	if (!force && !_scoreboardIsOpen) {
+		_scoreboardDirty = true;
+		return;
+	}
 	var p = AllPlayers[id]
 	var row = playerRows[id]
+	if (!p || !row) return;
 
-	if (p.isAlive)
-		row.classList.remove("player-row-dead")
-	else
-		row.classList.add("player-row-dead")
-
-	if (p.isSquadLeader)
-		row.classList.add("player-row-squadlead")
-	else
-		row.classList.remove("player-row-squadlead")
-
-	row.cells[0].textContent = p.name;
-	if (p.hash) row.title = "Hash: " + p.hash;
-
-	row.cells[1].textContent = p.kills + "/" + p.deaths
-
-	row.cells[2].textContent = ""
-	if (p.kit != "")
-	{
-		const imgNode = p.ns_kitImage.cloneNode(false);
-		imgNode.width = 16;imgNode.height = 16;
-		row.cells[2].appendChild(imgNode);
+	var alive = !!p.isAlive;
+	if (row._lastAlive !== alive) {
+		row._lastAlive = alive;
+		if (alive) row.classList.remove("player-row-dead");
+		else row.classList.add("player-row-dead");
 	}
-		
 
-	row.cells[3].textContent = ""
-	if (p.vehicleid >= 0 && (p.vehicleid in AllVehicles))
-	{
-		var vobj = AllVehicles[p.vehicleid]
-		if (vobj.ns_menuImage != null)
-		{
+	var isSL = !!p.isSquadLeader;
+	if (row._lastSL !== isSL) {
+		row._lastSL = isSL;
+		if (isSL) row.classList.add("player-row-squadlead");
+		else row.classList.remove("player-row-squadlead");
+	}
+
+	if (row._lastName !== p.name) {
+		row._lastName = p.name;
+		row.cells[0].textContent = p.name;
+	}
+	if (p.hash && row._lastHash !== p.hash) {
+		row._lastHash = p.hash;
+		row.title = "Hash: " + p.hash;
+	}
+
+	var kdStr = p.kills + "/" + p.deaths;
+	if (row._lastKD !== kdStr) {
+		row._lastKD = kdStr;
+		row.cells[1].textContent = kdStr;
+	}
+
+	var kitSrc = (p.kit != "" && p.ns_kitImage) ? (p.ns_kitImage.src || p.kit) : "";
+	if (row._lastKitSrc !== kitSrc) {
+		row._lastKitSrc = kitSrc;
+		row.cells[2].textContent = "";
+		if (kitSrc !== "" && p.ns_kitImage) {
+			const imgNode = p.ns_kitImage.cloneNode(false);
+			imgNode.width = 16; imgNode.height = 16;
+			row.cells[2].appendChild(imgNode);
+		}
+	}
+
+	var vobj = (p.vehicleid >= 0 && (p.vehicleid in AllVehicles)) ? AllVehicles[p.vehicleid] : null;
+	var vehSrc = (vobj && vobj.ns_menuImage != null) ? (vobj.ns_menuImage.src || vobj.name) : "";
+	if (row._lastVehSrc !== vehSrc) {
+		row._lastVehSrc = vehSrc;
+		row.cells[3].textContent = "";
+		if (vehSrc !== "" && vobj && vobj.ns_menuImage) {
 			const icon = vobj.ns_menuImage.cloneNode(false);
 			icon.width = 16; icon.height = 16;
-			row.cells[3].appendChild(icon)
+			row.cells[3].appendChild(icon);
 		}
-
 	}
 }
 
@@ -97,10 +130,19 @@ function playerRow_PlayerDeselectAll()
 	$(".player-row-selected").removeClass("player-row-selected")
 }
 
-function playerRow_UpdateAll()
+function playerRow_UpdateAll(force)
 {
+	if (!force && !_scoreboardIsOpen) {
+		_scoreboardDirty = true;
+		return;
+	}
+	var now = performance.now();
+	if (!force && now - _scoreboardLastAllMs < 200) {
+		return;
+	}
+	_scoreboardLastAllMs = now;
 	for (var i in AllPlayers)
-		playerRow_Update(i)
+		playerRow_Update(i, true)
 }
 
 function playerRow_Remove(id)

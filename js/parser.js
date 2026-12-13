@@ -747,6 +747,71 @@ class VehicleObject extends InterpolatedGameObject
 			if (vLow === "ammo_drop") {
 				return { key: "svg_dep_crate", weapon: false };
 			}
+			// General PR vehicle class icon inference (prevents newer faction vehicles like nl_trk_logistics from defaulting to boat)
+			if (!isDeployableStruct) {
+				if (vLow.includes("_trk_")) {
+					if (vLow.includes("logi")) return { key: "mini_trk_logi", weapon: false };
+					if (vLow.includes("_aa") || vLow.includes("flak") || vLow.includes("zu23")) return { key: "mini_trk_aa", weapon: false };
+					return { key: "mini_trk_supp", weapon: false };
+				}
+				if (vLow.includes("_tnk_") || vLow.includes("_tank_")) {
+					if (vLow.includes("light") || vLow.includes("pt76") || vLow.includes("amx13") || vLow.includes("stuart")) return { key: "mini_tnk_light", weapon: false };
+					return { key: "mini_tnk_heavy", weapon: false };
+				}
+				if (vLow.includes("_ifv_")) {
+					if (vLow.includes("heavy") || vLow.includes("cv90") || vLow.includes("bradley") || vLow.includes("bmp3") || vLow.includes("puma")) return { key: "mini_ifv_heavy", weapon: false };
+					return { key: "mini_ifv_medium", weapon: false };
+				}
+				if (vLow.includes("_apc_")) {
+					if (vLow.includes("heavy")) return { key: "mini_apc_heavy", weapon: false };
+					if (vLow.includes("light")) return { key: "mini_apc_light", weapon: false };
+					return { key: "mini_apc_medium", weapon: false };
+				}
+				if (vLow.includes("_rec_")) {
+					if (vLow.includes("heavy")) return { key: "mini_rec_heavy", weapon: false };
+					if (vLow.includes("light")) return { key: "mini_rec_light", weapon: false };
+					return { key: "mini_rec_medium", weapon: false };
+				}
+				if (vLow.includes("_aav_") || vLow.includes("_aa_")) {
+					return { key: "mini_aav_medium", weapon: false };
+				}
+				if (vLow.includes("_ahe_")) {
+					if (vLow.includes("heavy") || vLow.includes("apache") || vLow.includes("ah64") || vLow.includes("mi24") || vLow.includes("mi28") || vLow.includes("ka52")) return { key: "mini_ahe_heavy", weapon: false };
+					if (vLow.includes("light") || vLow.includes("kiowa") || vLow.includes("littlebird") || vLow.includes("mh6")) return { key: "mini_ahe_light", weapon: false };
+					return { key: "mini_ahe_medium", weapon: false };
+				}
+				if (vLow.includes("_the_")) {
+					if (vLow.includes("chinook") || vLow.includes("ch47")) return { key: "mini_the_heavy_chinook", weapon: false };
+					if (vLow.includes("osprey") || vLow.includes("mv22")) return { key: "mini_the_heavy_osprey", weapon: false };
+					if (vLow.includes("heavy") || vLow.includes("ch53") || vLow.includes("mi8") || vLow.includes("nh90") || vLow.includes("merlin")) return { key: "mini_the_heavy", weapon: false };
+					if (vLow.includes("light") || vLow.includes("mh6") || vLow.includes("uh1") || vLow.includes("lynx")) return { key: "mini_the_light", weapon: false };
+					return { key: "mini_the_medium", weapon: false };
+				}
+				if (vLow.includes("_jet_")) {
+					return { key: "mini_jet_1_attack", weapon: false };
+				}
+				if (vLow.includes("_tec_")) {
+					if (vLow.includes("logi")) return { key: "mini_tec_logi", weapon: false };
+					if (vLow.includes("spg")) return { key: "mini_tec_spg", weapon: false };
+					if (vLow.includes("rocket") || vLow.includes("ub32")) return { key: "mini_tec_rocket", weapon: false };
+					return { key: "mini_tec_50", weapon: false };
+				}
+				if (vLow.includes("_jep_")) {
+					if (vLow.includes("logi")) return { key: "mini_jep_logi", weapon: false };
+					if (vLow.includes("atgm") || vLow.includes("tow") || vLow.includes("milan") || vLow.includes("kornet")) return { key: "mini_jep_atgm", weapon: false };
+					if (vLow.includes("mg") || vLow.includes("50") || vLow.includes("m2") || vLow.includes("hmg") || vLow.includes("dshk")) return { key: "mini_jep_mg", weapon: false };
+					return { key: "mini_jep_supp", weapon: false };
+				}
+				if (vLow.includes("_civ_")) {
+					if (vLow.includes("truck") || vLow.includes("semi")) return { key: "mini_civ_truck", weapon: false };
+					if (vLow.includes("atv") || vLow.includes("quad")) return { key: "mini_civ_atv", weapon: false };
+					if (vLow.includes("bike") || vLow.includes("moto")) return { key: "mini_civ_dirtbike", weapon: false };
+					return { key: "mini_civ_car", weapon: false };
+				}
+				if (vLow.includes("_shp_") || vLow.includes("rhib") || vLow.includes("boat") || vLow.includes("lcvp")) {
+					return { key: "mini_shp_light", weapon: false };
+				}
+			}
 			if (isDeployableStruct) {
 				if (vLow.includes("tow") || vLow.includes("milan") || vLow.includes("kornet") || vLow.includes("hj8") || vLow.includes("spike") || vLow.includes("spg9")) {
 					return { key: "mini_stw_atgm", weapon: true };
@@ -777,8 +842,9 @@ class VehicleObject extends InterpolatedGameObject
 			return { key: "", weapon: false };
 		};
 
-		if (this.name in vehicleData) {
-			const data = vehicleData[this.name];
+		const vDataKey = (this.name in vehicleData) ? this.name : ((vLow in vehicleData) ? vLow : null);
+		if (vDataKey) {
+			const data = vehicleData[vDataKey];
 			let iconKey = (data.MiniMapIcon && data.MiniMapIcon !== "empty") ? data.MiniMapIcon : "";
 			if (!iconKey && data.MenuIcon && data.MenuIcon.startsWith("menuicon_")) {
 				const derived = "mini_" + data.MenuIcon.substring("menuicon_".length);
@@ -933,6 +999,28 @@ function VehicleUpdate(FullMessage)
 		}
 		if (InitialParse && (flags & (VEHICLEUPDATEFLAGS.POSITION | VEHICLEUPDATEFLAGS.ROTATION))) {
 			_predRecordSupplyVehicleSample(CurrentVehicle, _timeCounter);
+			// Record initial spawn location of every non-jet vehicle during InitialParse (jets start offmap until called)
+			if (typeof window !== "undefined" && (flags & VEHICLEUPDATEFLAGS.POSITION) &&
+				Number.isFinite(CurrentVehicle.X) && Number.isFinite(CurrentVehicle.Z) &&
+				CurrentVehicle.name && !CurrentVehicle.isClimbingVehicle) {
+				if (!window.DemoInitialVehicleSpawns) window.DemoInitialVehicleSpawns = {};
+				if (!window.DemoInitialVehicleSpawns[id]) {
+					const vnLow = String(CurrentVehicle.name).toLowerCase();
+					const isJet = /_jet_|_air_|^air_|usair_|ruair_|chair_|a10|su25|su27|su30|su34|mig2|mig1|f15|f16|f18|f4_|a4_|j10|q5|harrier|tornado|mirage|ef2000|gripen|c130|ac130|p51|p47|spitfire|bf109|fw190/.test(vnLow);
+					if (!isJet && (CurrentVehicle.X !== 0 || CurrentVehicle.Z !== 0)) {
+						window.DemoInitialVehicleSpawns[id] = {
+							id: id,
+							name: CurrentVehicle.name,
+							team: CurrentVehicle.team,
+							X: CurrentVehicle.X,
+							Y: CurrentVehicle.Y || 0,
+							Z: CurrentVehicle.Z,
+							rotation: CurrentVehicle.rotation || 0,
+							timeSec: _timeCounter || 0
+						};
+					}
+				}
+			}
 		}
 
 		if (flags & VEHICLEUPDATEFLAGS.HEALTH)

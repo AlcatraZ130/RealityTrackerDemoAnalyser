@@ -37,6 +37,7 @@ var MouseIsDown = false
 
 function MouseDown(event)
 {
+	if (typeof window !== "undefined" && window.RTS_ACTIVE) return;
 	// Left click only
 	if (event.button != 0)
 		return
@@ -59,6 +60,7 @@ function MouseDown(event)
 
 function MouseMove(event)
 {
+	if (typeof window !== "undefined" && window.RTS_ACTIVE) return;
 	var container = document.getElementById("renderers");
 
 	if (MouseIsDown)
@@ -111,6 +113,7 @@ const MinDistanceSquared = 350
 
 function MouseClick(event)
 {
+	if (typeof window !== "undefined" && window.RTS_ACTIVE) return;
 	event.preventDefault();
 	if (event.button != 0)
 		return
@@ -162,6 +165,7 @@ function doubleclick_Clear()
 
 function Wheel(event)
 {
+	if (typeof window !== "undefined" && window.RTS_ACTIVE) return;
 	if (typeof is3DMode !== "undefined" && is3DMode && typeof renderer3d !== "undefined") {
 		if (event.preventDefault) event.preventDefault();
 		if (typeof keysDown !== "undefined" && keysDown.has(86)) {

@@ -157,7 +157,7 @@ function update() {
 		console.error("Crash in update loop:", e);
 	}
 
-	if (animations.animationsPlaying() || isPlaying || (typeof window !== "undefined" && window.RTS_ACTIVE))
+	if (animations.animationsPlaying() || isPlaying || (typeof window !== "undefined" && (window.RTS_ACTIVE || (window.PrismLiveBridge && window.PrismLiveBridge.active && window.PrismLiveBridge.isLivePinned))))
 		requestUpdate();
 
 	if (!updateRequested)
@@ -187,6 +187,13 @@ function updateLogic(frameTime)
 			window.rtsEngine.step(frameTime);
 		}
 		return;
+	}
+	if (typeof window !== "undefined" && window.PrismLiveBridge && window.PrismLiveBridge.active) {
+		if (window.PrismLiveBridge.stepLiveLoop(frameTime)) {
+			if (typeof updateAllPlayersFocusTracking === "function") updateAllPlayersFocusTracking();
+			if (typeof updateSelectionSpeedAcousticLabel === "function") updateSelectionSpeedAcousticLabel();
+			return;
+		}
 	}
 	if (!isPlaying)
 		return;

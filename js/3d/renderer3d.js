@@ -2517,14 +2517,14 @@ class Renderer3d extends Initializable {
                     vec3(-0.11000,  0.03000, 0.10500),
                     vec3( 0.03000, -0.12500, 0.11500),
                     vec3(-0.07000, -0.14000, 0.15000),
-                    vec3( 0.21000,  0.22000, 0.19000),
-                    vec3(-0.23000,  0.19000, 0.21000),
-                    vec3( 0.34000, -0.06000, 0.27000),
+                    vec3( 0.21347,  0.22000, 0.19000),
+                    vec3(-0.23419,  0.19000, 0.21000),
+                    vec3( 0.34187, -0.06000, 0.27000),
                     vec3(-0.33000, -0.25000, 0.31000),
                     vec3( 0.14000,  0.49000, 0.35000),
                     vec3(-0.56000,  0.10000, 0.40000),
                     vec3( 0.46000,  0.34000, 0.45000),
-                    vec3(-0.18000, -0.60000, 0.52000)
+                    vec3(-0.18293, -0.60000, 0.52000)
                 );
 
                 int sampleCount = (u_ssaoQuality >= 3) ? 32 : ((u_ssaoQuality == 2) ? 20 : 12);
@@ -2583,7 +2583,7 @@ class Renderer3d extends Initializable {
                         float s = texture(u_ssaoRawTex, uv).r;
                         float d = linDepth(uv);
                         float d2 = float(x * x + y * y);
-                        float spatial = exp(-d2 * ((rad >= 2) ? 0.28 : 0.42));
+                        float spatial = exp(-d2 * ((rad >= 2) ? 0.28147 : 0.42));
                         float dw = spatial * exp(-abs(centerD - d) * u_depthSharpness);
                         sum += s * dw;
                         wSum += dw;

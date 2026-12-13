@@ -71,12 +71,39 @@ function eventDialog(options)
 		row.style.display = visible ? "" : "none";
 	}
 
+	this._domHydrated = false;
+	this._pendingEvents = [];
+
+	this._hydrateDom = function ()
+	{
+		if (this._domHydrated) return;
+		this._domHydrated = true;
+		if (this._pendingEvents.length === 0) return;
+
+		const frag = document.createDocumentFragment();
+		const tbody = this.tableElement.tBodies[0] || this.tableElement.createTBody();
+		for (let i = 0; i < this._pendingEvents.length; i++) {
+			const obj = this._pendingEvents[i];
+			const newRow = document.createElement("tr");
+			this.rowWriteFunction(obj, newRow);
+			this.DOMCollection.push(newRow);
+			this.applyRowFilter(newRow, i);
+			frag.appendChild(newRow);
+		}
+		this._pendingEvents.length = 0;
+		tbody.appendChild(frag);
+	}
+
 	this.applyFilterAll = function ()
 	{
 		const inp = document.getElementById(name + "FilterInput");
 		const chk = document.getElementById(name + "HideFuture");
 		this.filterText = inp ? inp.value.trim().toLowerCase() : "";
 		this.hideFuture = chk ? !!chk.checked : false;
+		if (!this._domHydrated) {
+			if (!this.filterText && !this.hideFuture) return;
+			this._hydrateDom();
+		}
 		for (let i = 0; i < this.DOMCollection.length; i++) {
 			this.applyRowFilter(this.DOMCollection[i], i);
 		}
@@ -86,9 +113,11 @@ function eventDialog(options)
 	//Enable the next row.
 	this.enableOne = function ()
 	{
-		const row = this.DOMCollection[this.lastEvent];
-		this.lastEvent++
-		this.applyRowFilter(row, this.lastEvent - 1)
+		const idx = this.lastEvent;
+		this.lastEvent++;
+		if (!this._domHydrated) return;
+		const row = this.DOMCollection[idx];
+		this.applyRowFilter(row, idx)
 		this.updateScroll()
 	}
 	
@@ -97,6 +126,7 @@ function eventDialog(options)
 	{
 		const oldLast = this.lastEvent;
 		this.lastEvent = newIterator;
+		if (!this._domHydrated) return;
 		const minIdx = Math.max(0, Math.min(oldLast, newIterator) - 1);
 		const maxIdx = Math.min(this.DOMCollection.length, Math.max(oldLast, newIterator) + 1);
 		for (var i = minIdx; i < maxIdx; i++) {
@@ -112,7 +142,14 @@ function eventDialog(options)
 	//Called when a new event is parsed (Only in initial parsing or network mode)
 	this.newEvent = function(obj)
 	{
-		const newRow = $("#"+name+"Table")[0].insertRow(-1) //Create a new row
+		if (obj && typeof obj === "object" && obj._capturedTimeStr == null && typeof getTimeStringOfTick === "function" && typeof Tick_Current !== "undefined") {
+			obj._capturedTimeStr = getTimeStringOfTick(Tick_Current);
+		}
+		if (!this._domHydrated) {
+			this._pendingEvents.push(obj);
+			return;
+		}
+		const newRow = this.tableElement.insertRow(-1) //Create a new row
 		this.rowWriteFunction(obj,newRow) //Use the custom function to style the row
 		newRow.classList.add('futureRow') 
 		this.DOMCollection.push(newRow) //Add it to our cached array
@@ -149,7 +186,7 @@ function eventDialog(options)
 		minHeight: options.minHeight,
 		minWidth: options.minWidth,
 		resize: () => this.updateScroll(), //These must be a lambda function because "this" means the object that called the function.
-		open: () => this.updateScroll(),
+		open: () => { this._hydrateDom(); this.updateScroll(); },
 		autoOpen: false,
 		title: options.title,
 		containment: "#mainContainer",
@@ -263,7 +300,7 @@ function setCellTeamColor(rowObject, cellIndex, team)
 
 function insertTimeCellAtIndex(row,index,obj,dialog)
 {
-	row.insertCell(index).innerHTML = getTimeStringOfTick(Tick_Current)
+	row.insertCell(index).innerHTML = (obj && obj._capturedTimeStr != null) ? obj._capturedTimeStr : getTimeStringOfTick(Tick_Current)
 	
 	//add click event
 	row.cells[index].onclick = () =>

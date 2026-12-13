@@ -237,7 +237,12 @@ class BuildingHeightmap {
     _normalizeMapKey(mapKey) {
         if (!mapKey) return "";
         let k = mapKey.toLowerCase().replace(/[\s\-]+/g, "_");
-        if (typeof window !== "undefined" && window.MAP_STATICS_DB && window.MAP_STATICS_DB[k]) return k;
+        const hasKey = (key) => {
+            if (typeof window === "undefined") return false;
+            if (window.MAP_STATICS_KEYS && window.MAP_STATICS_KEYS.has(key)) return true;
+            return !!(window.MAP_STATICS_DB && window.MAP_STATICS_DB[key]);
+        };
+        if (hasKey(k)) return k;
         
         const aliases = {
             "albasrah": "albasrah_2",
@@ -249,7 +254,7 @@ class BuildingHeightmap {
             "raselmasri": "ras_el_masri_2"
         };
         if (aliases[k]) return aliases[k];
-        if (typeof window !== "undefined" && window.MAP_STATICS_DB && window.MAP_STATICS_DB[k + "_2"]) return k + "_2";
+        if (hasKey(k + "_2")) return k + "_2";
         return k;
     }
 
@@ -283,47 +288,77 @@ class BuildingHeightmap {
             return;
         }
 
-        // - 1. Load overrides JSON (MapCollisionEditor edits) --
+        // - 1. Load overrides, 3D collision meshes, and lazy per-map statics JSON in parallel --
         const cacheBuster  = `?t=${Date.now()}`;
         const overrideUrl  = `MapFootprintOverrides/${mapKey}/${mapKey}_obb_overrides.json`;
         const overrideUrlL = `MapFootprintOverrides/${mapKey}/${mapKey.toLowerCase()}_obb_overrides.json`;
-        try {
-            let res = await fetch(overrideUrl + cacheBuster);
-            if (!res.ok) res = await fetch(overrideUrlL + cacheBuster);
-            if (res && res.ok) {
-                const data = await res.json();
-                if (data) {
-                    if (data.templateOverrides) {
-                        this.templateOverrides = Object.assign({}, this.templateOverrides, data.templateOverrides);
-                    }
-                    if (data.individualOverrides) {
-                        this.overrides = Object.assign({}, this.overrides,
-                            this._migrateOverridesToPosKey(data.individualOverrides));
-                    } else if (!data.templateOverrides) {
-                        this.overrides = Object.assign({}, this.overrides,
-                            this._migrateOverridesToPosKey(data));
-                    }
-                    if (data.customObjects) this.pendingCustomObjects = data.customObjects;
-                }
-            }
-        } catch (e) {
-            console.warn(`[BuildingHeightmap] Could not load overrides for ${mapKey}:`, e.message);
-        }
 
-        // -- 1b. Load 100% Authentic 3D Collision Meshes for the Map --
-        this.mesh3dDb = {};
-        try {
-            const meshRes = await fetch(`MapsStaticobjects/${mapKey}/${mapKey}_mesh3d.json?v=2.6_vstart_fix`);
-            if (meshRes.ok) {
-                this.mesh3dDb = await meshRes.json();
-                for (const key in this.mesh3dDb) {
-                    this._extract2DLinesFrom3D(this.mesh3dDb[key]);
+        const overridesPromise = (async () => {
+            try {
+                let res = await fetch(overrideUrl + cacheBuster);
+                if (!res.ok) res = await fetch(overrideUrlL + cacheBuster);
+                if (res && res.ok) {
+                    const data = await res.json();
+                    if (data) {
+                        if (data.templateOverrides) {
+                            this.templateOverrides = Object.assign({}, this.templateOverrides, data.templateOverrides);
+                        }
+                        if (data.individualOverrides) {
+                            this.overrides = Object.assign({}, this.overrides,
+                                this._migrateOverridesToPosKey(data.individualOverrides));
+                        } else if (!data.templateOverrides) {
+                            this.overrides = Object.assign({}, this.overrides,
+                                this._migrateOverridesToPosKey(data));
+                        }
+                        if (data.customObjects) this.pendingCustomObjects = data.customObjects;
+                    }
                 }
-                console.log(`[BuildingHeightmap] Loaded ${Object.keys(this.mesh3dDb).length} 3D collision meshes for ${mapKey}`);
+            } catch (e) {
+                console.warn(`[BuildingHeightmap] Could not load overrides for ${mapKey}:`, e.message);
             }
-        } catch (e) {
-            console.warn(`[BuildingHeightmap] No 3D mesh file for ${mapKey}:`, e.message);
-        }
+        })();
+
+        this.mesh3dDb = {};
+        const mesh3dPromise = (async () => {
+            try {
+                const meshRes = await fetch(`MapsStaticobjects/${mapKey}/${mapKey}_mesh3d.json?v=2.6_vstart_fix`);
+                if (meshRes.ok) {
+                    this.mesh3dDb = await meshRes.json();
+                    for (const key in this.mesh3dDb) {
+                        this._extract2DLinesFrom3D(this.mesh3dDb[key]);
+                    }
+                    console.log(`[BuildingHeightmap] Loaded ${Object.keys(this.mesh3dDb).length} 3D collision meshes for ${mapKey}`);
+                }
+            } catch (e) {
+                console.warn(`[BuildingHeightmap] No 3D mesh file for ${mapKey}:`, e.message);
+            }
+        })();
+
+        const staticsPromise = (async () => {
+            if (typeof window === "undefined") return;
+            window.MAP_STATICS_DB = window.MAP_STATICS_DB || {};
+            const mkLow = mapKey.toLowerCase();
+            if (window.MAP_STATICS_DB[mapKey] || window.MAP_STATICS_DB[mkLow]) return;
+            if (window.MAP_STATICS_KEYS && !window.MAP_STATICS_KEYS.has(mapKey) && !window.MAP_STATICS_KEYS.has(mkLow)) {
+                return;
+            }
+            // Free previously loaded maps from RAM before loading the active map's statics JSON
+            for (const oldKey in window.MAP_STATICS_DB) {
+                if (oldKey !== mapKey && oldKey !== mkLow) {
+                    delete window.MAP_STATICS_DB[oldKey];
+                }
+            }
+            try {
+                const sRes = await fetch(`maps_statics/${mkLow}.json?v=1.0`);
+                if (sRes && sRes.ok) {
+                    window.MAP_STATICS_DB[mkLow] = await sRes.json();
+                }
+            } catch (e) {
+                console.warn(`[BuildingHeightmap] Lazy statics fetch failed for ${mkLow}:`, e.message);
+            }
+        })();
+
+        await Promise.all([overridesPromise, mesh3dPromise, staticsPromise]);
 
         // -- 2a. Fast path: MAP_STATICS_DB (pre-compiled, instant) --
         const staticsKey = window.MAP_STATICS_DB ? (window.MAP_STATICS_DB[mapKey] ? mapKey : (window.MAP_STATICS_DB[mapKey.toLowerCase()] ? mapKey.toLowerCase() : null)) : null;
@@ -1311,7 +1346,7 @@ class BuildingHeightmap {
         let tx = stepX > 0 ? ((Math.floor(x1 / sCell) + 1) * sCell - x1) / dx : (stepX < 0 ? (x1 - Math.floor(x1 / sCell) * sCell) / (-dx) : Infinity);
         let tz = stepZ > 0 ? ((Math.floor(z1 / sCell) + 1) * sCell - z1) / dz : (stepZ < 0 ? (z1 - Math.floor(z1 / sCell) * sCell) / (-dz) : Infinity);
 
-        const checked = new Set();
+        const stamp = (this._rayStamp = ((this._rayStamp || 0) + 1) | 0);
         let closestHit = null;
 
         for (let step = 0; step < 4000; step++) {
@@ -1319,8 +1354,8 @@ class BuildingHeightmap {
             if (list) {
                 for (let i = 0; i < list.length; i++) {
                     const obb = list[i];
-                    if (checked.has(obb.id) || obb.hidden || obb.ignoreLOS) continue;
-                    checked.add(obb.id);
+                    if (obb._rayStamp === stamp || obb.hidden || obb.ignoreLOS) continue;
+                    obb._rayStamp = stamp;
 
                     const hit = this.checkRayPolygonIntersection(p1, p2, obb);
                     if (hit) {
@@ -1369,6 +1404,69 @@ class BuildingHeightmap {
         return this.grid[row * gridSize + col];
     }
 
+    _getMeshWalkGrid(mesh3d) {
+        if (mesh3d._walkGrid !== undefined) return mesh3d._walkGrid;
+        const indices = mesh3d.i;
+        const verts = mesh3d.v;
+        if (!indices || !verts || indices.length < 180) {
+            mesh3d._walkGrid = null;
+            return null;
+        }
+        const b = mesh3d.b;
+        let minX, maxX, minZ, maxZ;
+        if (b && b.length >= 6) {
+            minX = b[0]; maxX = b[3]; minZ = b[2]; maxZ = b[5];
+        } else {
+            minX = Infinity; maxX = -Infinity; minZ = Infinity; maxZ = -Infinity;
+            for (let v = 0; v < verts.length; v += 3) {
+                const vx = verts[v], vz = verts[v + 2];
+                if (vx < minX) minX = vx; if (vx > maxX) maxX = vx;
+                if (vz < minZ) minZ = vz; if (vz > maxZ) maxZ = vz;
+            }
+        }
+        const spanX = Math.max(0.5, maxX - minX);
+        const spanZ = Math.max(0.5, maxZ - minZ);
+        const N = 4;
+        const invX = N / spanX;
+        const invZ = N / spanZ;
+        const cells = new Array(N * N);
+        for (let c = 0; c < N * N; c++) cells[c] = [];
+
+        for (let k = 0; k < indices.length; k += 3) {
+            const i0 = indices[k] * 3, i1 = indices[k + 1] * 3, i2 = indices[k + 2] * 3;
+            const x0 = verts[i0], z0 = verts[i0 + 2];
+            const x1 = verts[i1], z1 = verts[i1 + 2];
+            const x2 = verts[i2], z2 = verts[i2 + 2];
+            const v0x = x2 - x0, v0z = z2 - z0;
+            const v1x = x1 - x0, v1z = z1 - z0;
+            const det = v0x * v1z - v1x * v0z;
+            if (Math.abs(det) < 1e-5) continue;
+            const y0 = verts[i0 + 1];
+            const dy1 = verts[i1 + 1] - y0;
+            const dy2 = verts[i2 + 1] - y0;
+            const nx = dy1 * v0z - v1z * dy2;
+            const nz = v1x * dy2 - dy1 * v0x;
+            // Pre-filter non-walkable wall faces ONCE forever for this building template!
+            if (det * det < 0.55 * (nx * nx + det * det + nz * nz)) continue;
+
+            const tMinX = Math.min(x0, x1, x2), tMaxX = Math.max(x0, x1, x2);
+            const tMinZ = Math.min(z0, z1, z2), tMaxZ = Math.max(z0, z1, z2);
+            const c0 = Math.max(0, Math.min(N - 1, Math.floor((tMinX - minX) * invX)));
+            const c1 = Math.max(0, Math.min(N - 1, Math.floor((tMaxX - minX) * invX)));
+            const r0 = Math.max(0, Math.min(N - 1, Math.floor((tMinZ - minZ) * invZ)));
+            const r1 = Math.max(0, Math.min(N - 1, Math.floor((tMaxZ - minZ) * invZ)));
+            for (let r = r0; r <= r1; r++) {
+                const rowOff = r * N;
+                for (let c = c0; c <= c1; c++) {
+                    cells[rowOff + c].push(k);
+                }
+            }
+        }
+        const gridObj = { N, minX, minZ, invX, invZ, cells };
+        mesh3d._walkGrid = gridObj;
+        return gridObj;
+    }
+
     /**
      * Fast spatial-grid lookup for walkable elevated structure surfaces (roofs, bridges, bunkers, interior slabs)
      * underneath [x, y, z], avoiding snapping interior multi-story soldiers up to the roof.
@@ -1413,36 +1511,69 @@ class BuildingHeightmap {
                     let meshHitY = bestY;
                     let foundTri = false;
 
-                    for (let k = 0; k < indices.length; k += 3) {
-                        const i0 = indices[k] * 3, i1 = indices[k + 1] * 3, i2 = indices[k + 2] * 3;
-                        const x0 = verts[i0], z0 = verts[i0 + 2];
-                        const x1 = verts[i1], z1 = verts[i1 + 2];
-                        const x2 = verts[i2], z2 = verts[i2 + 2];
+                    const wGrid = this._getMeshWalkGrid(mesh3d);
+                    if (wGrid) {
+                        const gc = Math.max(0, Math.min(wGrid.N - 1, Math.floor((lx - wGrid.minX) * wGrid.invX)));
+                        const gr = Math.max(0, Math.min(wGrid.N - 1, Math.floor((lzMesh - wGrid.minZ) * wGrid.invZ)));
+                        const triList = wGrid.cells[gr * wGrid.N + gc];
+                        for (let ti = 0; ti < triList.length; ti++) {
+                            const k = triList[ti];
+                            const i0 = indices[k] * 3, i1 = indices[k + 1] * 3, i2 = indices[k + 2] * 3;
+                            const x0 = verts[i0], z0 = verts[i0 + 2];
+                            const x1 = verts[i1], z1 = verts[i1 + 2];
+                            const x2 = verts[i2], z2 = verts[i2 + 2];
 
-                        const v0x = x2 - x0, v0z = z2 - z0;
-                        const v1x = x1 - x0, v1z = z1 - z0;
-                        const det = v0x * v1z - v1x * v0z;
-                        if (Math.abs(det) < 1e-5) continue;
+                            const v0x = x2 - x0, v0z = z2 - z0;
+                            const v1x = x1 - x0, v1z = z1 - z0;
+                            const det = v0x * v1z - v1x * v0z;
+                            const v2x = lx - x0, v2z = lzMesh - z0;
+                            const invDet = 1.0 / det;
+                            const u = (v2x * v1z - v1x * v2z) * invDet;
+                            if (u < -1e-3 || u > 1.001) continue;
+                            const v = (v0x * v2z - v2x * v0z) * invDet;
+                            if (v < -1e-3 || (u + v) > 1.001) continue;
 
-                        const v2x = lx - x0, v2z = lzMesh - z0;
-                        const invDet = 1.0 / det;
-                        const u = (v2x * v1z - v1x * v2z) * invDet;
-                        if (u < -1e-3 || u > 1.001) continue;
-                        const v = (v0x * v2z - v2x * v0z) * invDet;
-                        if (v < -1e-3 || (u + v) > 1.001) continue;
+                            const y0 = verts[i0 + 1];
+                            const dy1 = verts[i1 + 1] - y0;
+                            const dy2 = verts[i2 + 1] - y0;
+                            const triY = obbY + y0 + u * dy2 + v * dy1;
+                            if (triY <= maxTopMeshAllowed && (y - triY) <= 2.35 && triY > meshHitY) {
+                                meshHitY = triY;
+                                foundTri = true;
+                            }
+                        }
+                    } else {
+                        for (let k = 0; k < indices.length; k += 3) {
+                            const i0 = indices[k] * 3, i1 = indices[k + 1] * 3, i2 = indices[k + 2] * 3;
+                            const x0 = verts[i0], z0 = verts[i0 + 2];
+                            const x1 = verts[i1], z1 = verts[i1 + 2];
+                            const x2 = verts[i2], z2 = verts[i2 + 2];
 
-                        const y0 = verts[i0 + 1];
-                        const dy1 = verts[i1 + 1] - y0;
-                        const dy2 = verts[i2 + 1] - y0;
-                        const nx = dy1 * v0z - v1z * dy2;
-                        const nz = v1x * dy2 - dy1 * v0x;
-                        if (det * det < 0.55 * (nx * nx + det * det + nz * nz)) continue; // Skip steep/wall faces (> ~42 deg)
+                            const v0x = x2 - x0, v0z = z2 - z0;
+                            const v1x = x1 - x0, v1z = z1 - z0;
+                            const det = v0x * v1z - v1x * v0z;
+                            if (Math.abs(det) < 1e-5) continue;
 
-                        const triY = obbY + y0 + u * dy2 + v * dy1;
-                        // Allow up to 2.35m below ref y and +0.68m above (handles standing pelvis + Int16 quantization over slabs/stairs)
-                        if (triY <= maxTopMeshAllowed && (y - triY) <= 2.35 && triY > meshHitY) {
-                            meshHitY = triY;
-                            foundTri = true;
+                            const v2x = lx - x0, v2z = lzMesh - z0;
+                            const invDet = 1.0 / det;
+                            const u = (v2x * v1z - v1x * v2z) * invDet;
+                            if (u < -1e-3 || u > 1.001) continue;
+                            const v = (v0x * v2z - v2x * v0z) * invDet;
+                            if (v < -1e-3 || (u + v) > 1.001) continue;
+
+                            const y0 = verts[i0 + 1];
+                            const dy1 = verts[i1 + 1] - y0;
+                            const dy2 = verts[i2 + 1] - y0;
+                            const nx = dy1 * v0z - v1z * dy2;
+                            const nz = v1x * dy2 - dy1 * v0x;
+                            if (det * det < 0.55 * (nx * nx + det * det + nz * nz)) continue; // Skip steep/wall faces (> ~42 deg)
+
+                            const triY = obbY + y0 + u * dy2 + v * dy1;
+                            // Allow up to 2.35m below ref y and +0.68m above (handles standing pelvis + Int16 quantization over slabs/stairs)
+                            if (triY <= maxTopMeshAllowed && (y - triY) <= 2.35 && triY > meshHitY) {
+                                meshHitY = triY;
+                                foundTri = true;
+                            }
                         }
                     }
 
@@ -1579,9 +1710,10 @@ class BuildingHeightmap {
         const c0 = Math.floor(rawX / sCell);
         const r0 = Math.floor(rawZ / sCell);
 
-        // Gather unique candidate non-vegetation OBBs in 3x3 cell neighborhood
-        const candidates = [];
-        const seen = new Set();
+        // Gather unique candidate non-vegetation OBBs in 3x3 cell neighborhood (zero heap allocations via stamp + scratch array)
+        const candidates = this._colCandidates || (this._colCandidates = []);
+        candidates.length = 0;
+        const colStamp = (this._colStamp = ((this._colStamp || 0) + 1) | 0);
         for (let dc = -1; dc <= 1; dc++) {
             for (let dr = -1; dr <= 1; dr++) {
                 const list = this.spatialGrid.get((c0 + dc) + "," + (r0 + dr));
@@ -1589,8 +1721,8 @@ class BuildingHeightmap {
                 for (let i = 0; i < list.length; i++) {
                     const obb = list[i];
                     if (!obb || obb.hidden || obb.ignoreLOS || obb.isVegetation) continue;
-                    if (seen.has(obb.id)) continue;
-                    seen.add(obb.id);
+                    if (obb._colStamp === colStamp) continue;
+                    obb._colStamp = colStamp;
                     if (obb.maxY != null && obb.maxY < bodyMinY) continue;
                     if (obb.minY != null && obb.minY > bodyMaxY) continue;
                     candidates.push(obb);

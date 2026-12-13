@@ -95,7 +95,7 @@ class Water3dRenderer extends Initializable {
                 // Slow large-scale domain warp breaks up periodic grid patterns at medium/high altitude
                 vec2 warp = vec2(
                     sin(p.x * 0.031 + p.y * 0.047 + t * 0.23) * 2.4 + cos(p.y * 0.019 - t * 0.17) * 1.8,
-                    cos(p.x * 0.043 - p.y * 0.029 - t * 0.19) * 2.4 + sin(p.x * 0.021 + t * 0.15) * 1.8
+                    cos(p.x * 0.043 - p.y * 0.029 - t * 0.190233) * 2.4 + sin(p.x * 0.021 + t * 0.15) * 1.8
                 );
                 vec2 pw = p + warp;
 
@@ -104,7 +104,7 @@ class Water3dRenderer extends Initializable {
                 float a2 = -pw.x * 0.1387 + pw.y * 0.2193 - t * 0.59;
                 float a3 = pw.x * 0.3119 - pw.y * 0.2741 + t * 0.91;
                 float a4 = pw.x * 0.4873 + pw.y * 0.3821 - t * 1.13;
-                float a5 = -pw.x * 0.6317 + pw.y * 0.5179 + t * 1.37;
+                float a5 = -pw.x * 0.6317 + pw.y * 0.530609 + t * 1.37;
                 float a6 = pw.x * 0.2413 + pw.y * 0.7619 - t * 1.05;
 
                 float dx = cos(a1) * 0.1731 * 0.34
@@ -117,7 +117,7 @@ class Water3dRenderer extends Initializable {
                          + cos(a2) * 0.2193 * 0.30
                          - cos(a3) * 0.2741 * 0.17
                          + cos(a4) * 0.3821 * 0.10
-                         + cos(a5) * 0.5179 * 0.06
+                         + cos(a5) * 0.530609 * 0.06
                          + cos(a6) * 0.7619 * 0.07;
 
                 return normalize(vec3(-dx * strength, 1.0, -dz * strength));
@@ -170,7 +170,7 @@ class Water3dRenderer extends Initializable {
                 // Gentle sun-aligned diffuse & specular shimmer (distance specular-AA widens highlight smoothly)
                 vec3 L = normalize(uSunDir);
                 vec3 H = normalize(L + V);
-                float specExp = mix(88.0, 26.0, smoothstep(80.0, 750.0, camDist));
+                float specExp = mix(88.876, 26.0, smoothstep(80.0, 750.0, camDist));
                 float specGain = mix(0.42, 0.20, smoothstep(80.0, 750.0, camDist));
                 float spec = pow(max(dot(N, H), 0.0), specExp) * specGain * sunScale * distFade * shoreCalm;
                 if (uIsTopDown == 1) spec *= 0.25;

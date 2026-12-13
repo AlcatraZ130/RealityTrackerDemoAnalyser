@@ -736,8 +736,8 @@
             const pid = Number(player.id) || 0;
             const st = this._getOrCreateState(pid);
 
-            // Distance LOD animation throttling: full 60Hz <55m, 20Hz at 55-120m, 10Hz >120m (reuses cached 80-bone row!)
-            const minInterval = (camDist > 120.0) ? 0.10 : ((camDist > 55.0) ? 0.05 : 0.0);
+            // Distance LOD animation throttling: full 60Hz <45m, 20Hz at 45-90m, 8Hz >90m (reuses cached 80-bone row!)
+            const minInterval = (camDist > 90.0) ? 0.125 : ((camDist > 45.0) ? 0.05 : 0.0);
             if (!hideHead && minInterval > 0.0 && st.hasCachedRow &&
                 st.lastEvalStance === stance && st.lastEvalGrip === gripName &&
                 Math.abs(curTimeSec - st.lastEvalTime) < minInterval) {

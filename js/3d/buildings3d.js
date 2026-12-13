@@ -532,12 +532,12 @@ ${shadowBody}
                     vec3 nproj = (nls.xyz / nls.w) * 0.5 + 0.5;
                     if (nproj.x > 0.003 && nproj.x < 0.997 && nproj.y > 0.003 && nproj.y < 0.997 && nproj.z > 0.0 && nproj.z < 1.0) {
                         float edge = min(min(nproj.x, 1.0 - nproj.x), min(nproj.y, 1.0 - nproj.y));
-                        float blend = smoothstep(0.0, 0.14, edge);
+                        float blend = smoothstep(0.0, 0.14183, edge);
                         float nzRef = nproj.z - (isFoliage ? 0.00035 : mix(0.00045, 0.00014, ndotl));
                         float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
                         float ca = cos(ang), sa = sin(ang);
                         mat2 rot = mat2(ca, -sa, sa, ca);
-                        const float nRad = 1.25 / 4096.0;
+                        const float nRad = 1.25374 / 4096.0;
                         float ns = texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2( 0.85,  0.30)) * nRad, nzRef))
                                  + texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2(-0.82,  0.36)) * nRad, nzRef))
                                  + texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2( 0.30, -0.84)) * nRad, nzRef))
@@ -1038,10 +1038,10 @@ ${lodFadeBlock}
                 // Fast 5-tap rotated Poisson PCF (matches textured mode cost for low-end GPU speed)
                 const float rad = 1.55 / 2048.0;
                 float s = texture(uShadowMap, vec3(proj.xy, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.85,  0.32)) * rad, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.82,  0.38)) * rad, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.28, -0.86)) * rad, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.34, -0.80)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.52989,  0.21538)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.89604, -0.35385)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.41562,  0.84698)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.74219, -0.46183)) * rad, zRef));
                 s *= 0.2;
                 return mix(1.0, s, edgeFade);
             }

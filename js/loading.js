@@ -315,6 +315,11 @@ function createColoredMapIcons()
 function stage1LoadingFininshed() {
 	createColoredMapIcons()
 
+	if (typeof window.PrismLiveBridge !== "undefined" && window.PrismLiveBridge && window.PrismLiveBridge.enabled) {
+		window.PrismLiveBridge.init();
+		return;
+	}
+
 	const dbgParam = (getUrlParameter("debug") || "").toLowerCase();
 	if (dbgParam && typeof window.DebugLab !== "undefined") {
 		if (dbgParam === "mechanics" || dbgParam === "1") {
@@ -717,6 +722,7 @@ function ParseDemo_Start()
 	Tick_Current = 0
 	if (typeof AllPlayers !== "undefined") AllPlayers = {}
 	if (typeof AllVehicles !== "undefined") AllVehicles = {}
+	if (typeof window !== "undefined") window.DemoInitialVehicleSpawns = {}
 	if (typeof AllFobs !== "undefined") AllFobs = {}
 	if (typeof AllRallies !== "undefined") AllRallies = {}
 	if (typeof AllFlags !== "undefined") AllFlags = {}

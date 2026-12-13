@@ -22,27 +22,27 @@
 	<script src="js/bookmark.js"></script>
 	<script src="js/events.js"></script>
 	<script src="js/selection.js?v=2.6_fob_clean"></script>
-	<script src="js/scoreboard.js?v=1.1_1pv_crew_fix"></script>
-	<script src="js/vehicletables.js?v=1.1_1pv_crew_fix"></script>
+	<script src="js/scoreboard.js?v=1.2_perf_diff"></script>
+	<script src="js/vehicletables.js?v=1.2_perf_lazy"></script>
 	<script src="js/loading.js?v=4.0_debug_lab"></script>
-	<script src="js/main.js?v=5.4_roads3d"></script>
+	<script src="js/main.js?v=5.6_perf_tick_gate"></script>
 	<script src="js/serverinfo.js"></script>
-	<script src="js/draggingandzoom.js?v=3.4_zoom_3deg"></script>
+	<script src="js/draggingandzoom.js?v=3.5_rts"></script>
 	<script src="js/3d/map_camo_db.js?v=2.1_pr_actions"></script>
 	<script src="js/3d/soldier_loadout_db.js?v=2.3_knife_sec"></script>
 	<script src="js/parser.js?v=6.9_fob_50m_dig"></script>
 	<script src="js/protocol.js"></script>
 	<script src="js/killlines.js"></script>
 	<script src="js/helperfunctions.js"></script>
-	<script src="js/eventdialog.js"></script>
+	<script src="js/eventdialog.js?v=1.1_perf_lazy_dom"></script>
 	<script src="js/highlightarea.js"></script>
-	<!-- Footprint vector databases (86 maps, 2692 silhouettes) -->
-	<script src="js/map_statics_db.js?v=pr_upd_audit_fixes"></script>
+	<!-- Footprint vector databases (lazy per-map statics JSON + 2692 silhouettes) -->
+	<script src="js/map_statics_manifest.js?v=1.0_lazy"></script>
 	<script src="js/mesh_2d_footprints.js?v=2.6_audit_fixes"></script>
-	<script src="js/buildingheightmap.js?v=3.8_debug_clean"></script>
+	<script src="js/buildingheightmap.js?v=4.0_perf_grid_lazy"></script>
 	<script src="js/ordershistory.js"></script>
 	<script src="js/playerhistory.js"></script>
-	<script src="js/demoanalyser.js?v=4.9.9_roads3d"></script>
+	<script src="js/demoanalyser.js?v=5.0_perf_focus"></script>
 	<script src="js/flankchrono.js?v=2.0_tactical_hud"></script>
 	<script src="js/analysertimeline.js?v=2.7_playhead_sync"></script>
 	<script src="js/analyserpreload.js?v=2.1_tick_align"></script>
@@ -54,11 +54,11 @@
 	<script src="js/3d/sky_db.js?v=1.4_weather"></script>
 	<script src="js/3d/skybox.js?v=1.4"></script>
 	<script src="js/3d/terrain_detail_db.js?v=pr_upd_phase2"></script>
-	<script src="js/3d/terrain.js?v=3.1_pr_shaders"></script>
+	<script src="js/3d/terrain.js?v=4.0_perf_lod_cull"></script>
 	<script src="js/3d/roads_db.js?v=1.0"></script>
 	<script src="js/3d/roads3d.js?v=1.1_uv_fix"></script>
 	<script src="js/3d/foliage_volumes.js?v=1.4"></script>
-	<script src="js/3d/buildings3d.js?v=14.2_matte_concrete"></script>
+	<script src="js/3d/buildings3d.js?v=15.1_perf_lod5_zfight"></script>
 	<script src="js/3d/geometry2d.js"></script>
 	<script src="js/3d/geometry.js"></script>
 	<script src="js/3d/pr_maps_database.js?v=pr_upd_1794574015"></script>
@@ -69,20 +69,32 @@
 	<script src="js/3d/vehicle_wrecks_db.js?v=2.0_dmg_pos"></script>
 	<script src="js/3d/pr_effects_db.js?v=2.0_feathered"></script>
 	<script src="js/3d/debug_catalog_db.js?v=1.2_all_dep"></script>
-	<script src="js/3d/soldier_animator.js?v=3.1_batch_upload"></script>
-	<script src="js/3d/cow_mode.js?v=1.1"></script>
-	<script src="js/3d/entities3d.js?v=22.5_zoom_lod"></script>
+	<script src="js/3d/soldier_animator.js?v=3.2_perf_lod"></script>
+	<script src="js/3d/cow_mode.js?v=1.0"></script>
+	<script src="js/3d/entities3d.js?v=23.0_perf_cache"></script>
 	<script src="js/3d/water3d.js?v=1.3_warp"></script>
 	<script src="js/3d/lines3d.js?v=12.1_topdown_no_occ"></script>
 	<script src="js/3d/smoke3d.js?v=2.4_rooftop_dust"></script>
 	<script src="js/3d/weather3d.js?v=1.2_demo_sync"></script>
-	<script src="js/3d/renderer3d.js?v=9.17_fob_pick"></script>
-	<script src="js/3d/hud3d.js?v=5.1_fob_2d_exact"></script>
+	<script src="js/3d/renderer3d.js?v=10.1_adaptive_znear"></script>
+	<script src="js/3d/hud3d.js?v=5.5_perf_cache"></script>
 	<script src="js/debug_lab.js?v=2.9_en"></script>
+	<script src="js/rts/rts_state.js?v=2.0_dod_db"></script>
+	<script src="js/rts/rts_buildings.js?v=1.0"></script>
+	<script src="js/rts/rts_pathing.js?v=1.0"></script>
+	<script src="js/rts/rts_camera.js?v=2.0_rmb_fix"></script>
+	<script src="js/rts/rts_units.js?v=2.0_pathing_veh"></script>
+	<script src="js/rts/rts_logistics.js?v=1.0"></script>
+	<script src="js/rts/rts_combat.js?v=2.0_perf_scan"></script>
+	<script src="js/rts/rts_fog.js?v=2.0_lowres"></script>
+	<script src="js/rts/rts_ai.js?v=1.0"></script>
+	<script src="js/rts/rts_ui.js?v=2.0_perf_fac"></script>
+	<script src="js/rts/rts_bridge.js?v=2.0_3d_ground"></script>
+	<script src="js/rts/rts_debug.js?v=1.0"></script>
 	<script>if (window.module) module = window.module;</script>
 	<!-- <script src="js/init_prt.js"></script> -->
 	<link href="https://fonts.googleapis.com/css?family=Open+Sans|Roboto" rel="stylesheet">
-	<link rel="stylesheet" type="text/css" href="style.css?v=4.0_speed_toggle">
+	<link rel="stylesheet" type="text/css" href="style.css?v=4.1_perf_no_blur">
 </head>
 	<body>
 		<div id="downloads">
