@@ -99,26 +99,26 @@ class Water3dRenderer extends Initializable {
                 );
                 vec2 pw = p + warp;
 
-                // 6 directional swells & ripples with mutually irrational frequencies/angles
-                float a1 = pw.x * 0.1731 + pw.y * 0.1297 + t * 0.72;
-                float a2 = -pw.x * 0.1387 + pw.y * 0.2193 - t * 0.59;
-                float a3 = pw.x * 0.3119 - pw.y * 0.2741 + t * 0.91;
-                float a4 = pw.x * 0.4873 + pw.y * 0.3821 - t * 1.13;
-                float a5 = -pw.x * 0.6317 + pw.y * 0.530609 + t * 1.37;
-                float a6 = pw.x * 0.2413 + pw.y * 0.7619 - t * 1.05;
+                // 6 directional swells & ripples — cache each cos() ONCE (6 trig ops instead of 12 per ocean pixel!)
+                float c1 = cos(pw.x * 0.1731 + pw.y * 0.1297 + t * 0.72);
+                float c2 = cos(-pw.x * 0.1387 + pw.y * 0.2193 - t * 0.59);
+                float c3 = cos(pw.x * 0.3119 - pw.y * 0.2741 + t * 0.91);
+                float c4 = cos(pw.x * 0.4873 + pw.y * 0.3821 - t * 1.13);
+                float c5 = cos(-pw.x * 0.6317 + pw.y * 0.530609 + t * 1.37);
+                float c6 = cos(pw.x * 0.2413 + pw.y * 0.7619 - t * 1.05);
 
-                float dx = cos(a1) * 0.1731 * 0.34
-                         - cos(a2) * 0.1387 * 0.30
-                         + cos(a3) * 0.3119 * 0.17
-                         + cos(a4) * 0.4873 * 0.10
-                         - cos(a5) * 0.6317 * 0.06
-                         + cos(a6) * 0.2413 * 0.07;
-                float dz = cos(a1) * 0.1297 * 0.34
-                         + cos(a2) * 0.2193 * 0.30
-                         - cos(a3) * 0.2741 * 0.17
-                         + cos(a4) * 0.3821 * 0.10
-                         + cos(a5) * 0.530609 * 0.06
-                         + cos(a6) * 0.7619 * 0.07;
+                float dx = c1 * 0.058854
+                         - c2 * 0.041610
+                         + c3 * 0.053023
+                         + c4 * 0.048730
+                         - c5 * 0.037902
+                         + c6 * 0.016891;
+                float dz = c1 * 0.044098
+                         + c2 * 0.065790
+                         - c3 * 0.046597
+                         + c4 * 0.038210
+                         + c5 * 0.031837
+                         + c6 * 0.053333;
 
                 return normalize(vec3(-dx * strength, 1.0, -dz * strength));
             }
@@ -333,7 +333,7 @@ class Water3dRenderer extends Initializable {
         const verts = [];
         const indices = [];
 
-        const addSubdividedGrid = (xMin, xMax, zMin, zMax, nx, nz) => {
+        const addSubdividedGrid = (xMin, xMax, zMin, zMax, nx, nz, cullDryCells = false) => {
             const baseVert = verts.length / 3;
             for (let rz = 0; rz <= nz; rz++) {
                 const z = zMin + (zMax - zMin) * (rz / nz);
@@ -343,8 +343,29 @@ class Water3dRenderer extends Initializable {
                 }
             }
             const stride = nx + 1;
+            const cellStepH = (hSize - 1) / nx;
             for (let rz = 0; rz < nz; rz++) {
                 for (let cx = 0; cx < nx; cx++) {
+                    if (cullDryCells) {
+                        // Skip interior water quads completely buried under dry land/hills!
+                        const hStartX = Math.max(0, Math.floor(cx * cellStepH) - 1);
+                        const hEndX = Math.min(hSize - 1, Math.ceil((cx + 1) * cellStepH) + 1);
+                        const hStartZ = Math.max(0, Math.floor(rz * cellStepH) - 1);
+                        const hEndZ = Math.min(hSize - 1, Math.ceil((rz + 1) * cellStepH) + 1);
+                        let hasWet = false;
+                        const sStep = Math.max(1, Math.floor((hEndX - hStartX) / 4));
+                        for (let hz = hStartZ; hz <= hEndZ && !hasWet; hz += sStep) {
+                            const safeRow = (hSize - 1) - hz;
+                            for (let hx = hStartX; hx <= hEndX; hx += sStep) {
+                                const hVal = heightmap.getHeightFromOffset(safeRow, hx);
+                                if (hVal <= seaLevel + 0.40) {
+                                    hasWet = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!hasWet) continue;
+                    }
                     const i0 = baseVert + rz * stride + cx;
                     const i1 = i0 + 1;
                     const i2 = i0 + stride;
@@ -354,8 +375,8 @@ class Water3dRenderer extends Initializable {
             }
         };
 
-        // Playable map interior: 32x32 grid (~32-64m cell size -> rock-solid perspective Z/W!)
-        addSubdividedGrid(-halfT, halfT, -halfT, halfT, 32, 32);
+        // Playable map interior: 32x32 grid with dry-cell culling (zero water quads rasterized under hills/cities!)
+        addSubdividedGrid(-halfT, halfT, -halfT, halfT, 32, 32, true);
 
         // Coastal/island maps: 4 subdivided outer ocean aprons reaching 14km out to the fog horizon
         if (this._hasOuterOcean) {

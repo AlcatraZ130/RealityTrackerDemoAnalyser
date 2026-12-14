@@ -50,7 +50,8 @@ class SkyboxRenderer extends Initializable {
             void main(void) {
                 vWorldDir = aPosition;
                 vec3 worldPos = uCameraPos + aPosition * 500.224;
-                gl_Position = uProjectionMatrix * uViewMatrix * vec4(worldPos, 1.0);
+                vec4 clipPos = uProjectionMatrix * uViewMatrix * vec4(worldPos, 1.0);
+                gl_Position = clipPos.xyww;
             }
         `;
 

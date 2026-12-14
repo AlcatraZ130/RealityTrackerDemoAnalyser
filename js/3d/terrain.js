@@ -8,9 +8,9 @@ var terrainRenderer;
 class TerrainRenderer extends Initializable {
     indices = null;
     TERRAINSEGMENT_SIZE = 128;
-    TERRAINSEGMENT_LODSIZE = [129, 65, 33];
-    TERRAINSEGMENT_LODSTEP = [1, 2, 4];
-    TERRAINSEGMENT_LODSCALE = [1, 2, 4];
+    TERRAINSEGMENT_LODSIZE = [129, 65, 33, 17];
+    TERRAINSEGMENT_LODSTEP = [1, 2, 4, 8];
+    TERRAINSEGMENT_LODSCALE = [1, 2, 4, 8];
     TERRAINSEGMENT_LODINDEXSIZE = [];
 
     mapTexture = null;
@@ -161,17 +161,15 @@ class TerrainRenderer extends Initializable {
               float edge = min(min(proj.x, 1.0 - proj.x), min(proj.y, 1.0 - proj.y));
               float edgeFade = smoothstep(0.0, 0.12, edge);
               float zRef = proj.z - 0.00024;
-              // Crisp 5-tap rotated Poisson PCF for tighter entities-only dynamic shadow frustum
+              // Crisp 3-tap rotated Poisson PCF (hardware LINEAR 2x2 PCF per tap = 12x effective samples)
               float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
               float ca = cos(ang), sa = sin(ang);
               mat2 rot = mat2(ca, -sa, sa, ca);
               const float rad = 1.05 / 2048.0;
-              float s = texture(uShadowMap, vec3(proj.xy, zRef));
-              s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.85217,  0.32419)) * rad, zRef));
-              s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.82292,  0.38165)) * rad, zRef));
-              s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.28898, -0.86354)) * rad, zRef));
-              s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.34467, -0.80801)) * rad, zRef));
-              s *= 0.2;
+              float s = texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.86,  0.25)) * rad, zRef));
+              s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.65,  0.62)) * rad, zRef));
+              s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.20, -0.88)) * rad, zRef));
+              s *= 0.3333333;
               return mix(1.0, s, edgeFade);
             }
 
@@ -213,21 +211,21 @@ class TerrainRenderer extends Initializable {
                   w[4] = splat1.g;
                   w[5] = splat1.b;
 
-                  // Dual-octave anti-tiling close up (<130m); single fetch at mid-range saves 50% anisotropic array lookups
+                  // Dual-octave anti-tiling close up (<95m); single fetch at mid-range saves 50% anisotropic array lookups
                   const mat2 rotMat = mat2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
                   const float macroScale = 0.29;
-                  bool useMacroOctave = (dist < 130.0);
+                  bool useMacroOctave = (dist < 95.0);
                   vec2 rotUv = useMacroOctave ? (rotMat * vTextureCoord) : vec2(0.0);
                   vec2 rotDx = useMacroOctave ? (rotMat * uvDx) : vec2(0.0);
                   vec2 rotDy = useMacroOctave ? (rotMat * uvDy) : vec2(0.0);
-                  float macroMix = useMacroOctave ? mix(0.32, 0.50, smoothstep(25.0, 125.0, dist)) : 0.0;
+                  float macroMix = useMacroOctave ? mix(0.32, 0.50, smoothstep(22.0, 92.0, dist)) : 0.0;
 
                   vec3 accumDetail = vec3(0.0);
                   float weightSum = 0.0;
                   for (int i = 0; i < 6; i++) {
                     int bit = 1 << i;
                     float wi = w[i];
-                    if ((uActiveMask & bit) != 0 && wi > 0.035) {
+                    if ((uActiveMask & bit) != 0 && wi > 0.06) {
                       float rep = uLayerRepeats[i];
                       vec3 dFine = textureGrad(
                         uDetailArray,
@@ -706,7 +704,7 @@ class TerrainRenderer extends Initializable {
             || gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
         if (anisoExt) {
             const maxAniso = gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
-            gl.texParameterf(gl.TEXTURE_2D_ARRAY, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(16.0, maxAniso));
+            gl.texParameterf(gl.TEXTURE_2D_ARRAY, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8.0, maxAniso));
         }
         gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
@@ -870,10 +868,13 @@ class TerrainRenderer extends Initializable {
         const fogD = fogActive ? (renderer3d.fogCullDist || 0) : 0;
         const fogDistSq = fogD * fogD;
         const projScale = Math.max(1.0, projMat[5] || 1.0);
-        const lod1DistSq = (450.0 * projScale) * (450.0 * projScale);
-        const lod2DistSq = (1100.0 * projScale) * (1100.0 * projScale);
+        const lod1DistSq = (240.0 * projScale) * (240.0 * projScale);
+        const lod2DistSq = (520.0 * projScale) * (520.0 * projScale);
+        const lod3DistSq = (950.0 * projScale) * (950.0 * projScale);
 
-        let drawnSegs = 0;
+        if (!this._visSegList) this._visSegList = [];
+        const visList = this._visSegList;
+        visList.length = 0;
         for (let r = 0; r < this.segments.length; r++) {
             const row = this.segments[r];
             for (let c = 0; c < row.length; c++) {
@@ -885,13 +886,20 @@ class TerrainRenderer extends Initializable {
                 const dy = Math.max(0.0, Math.max(segment.minY - cam[1], cam[1] - segment.maxY));
                 const dz = Math.max(0.0, Math.max(segment.minZ - cam[2], cam[2] - segment.maxZ));
                 const dSq = dx * dx + dy * dy + dz * dz;
-                const lod = (dSq > lod2DistSq) ? 2 : ((dSq > lod1DistSq) ? 1 : 0);
-                segment.draw(lod);
-                drawnSegs++;
+                segment._sortDistSq = dSq;
+                segment._sortLod = (dSq > lod3DistSq) ? 3 : ((dSq > lod2DistSq) ? 2 : ((dSq > lod1DistSq) ? 1 : 0));
+                visList.push(segment);
             }
         }
+        if (visList.length > 1) {
+            visList.sort((a, b) => a._sortDistSq - b._sortDistSq);
+        }
+        for (let i = 0; i < visList.length; i++) {
+            const seg = visList[i];
+            seg.draw(seg._sortLod);
+        }
         gl.bindVertexArray(null);
-        this.lastDrawnSegments = drawnSegs;
+        this.lastDrawnSegments = visList.length;
     }
 
     drawDepth(aPosLoc, eyeViewProj = null, eyeX = 0, eyeY = 0, eyeZ = 0, maxDist = 0) {

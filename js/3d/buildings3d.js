@@ -414,28 +414,18 @@ class Building3dRenderer extends Initializable {
 
     _buildTexFragmentShader(withAlphaDiscard, withLodFade = false, fastShadowPcf = false) {
         const shadowBody = fastShadowPcf ? `
-                // Fast 4-tap rotated PCF for distant chunks, fading batches & foliage cutouts
-                float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
-                float ca = cos(ang), sa = sin(ang);
-                mat2 rot = mat2(ca, -sa, sa, ca);
-                const float rad = 1.50 / 2048.0;
-                float s = texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.85,  0.30)) * rad, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.82,  0.36)) * rad, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.30, -0.84)) * rad, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.34, -0.80)) * rad, zRef));
-                s *= 0.25;
-        ` : `
-                // 5-tap rotated Poisson PCF (with hardware LINEAR depth comparison)
-                float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
-                float ca = cos(ang), sa = sin(ang);
-                mat2 rot = mat2(ca, -sa, sa, ca);
-                const float rad = 1.55 / 2048.0;
+                // Fast 1-tap hardware 2x2 PCF for distant chunks, fading batches & foliage cutouts
                 float s = texture(uShadowMap, vec3(proj.xy, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.85,  0.32)) * rad, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.82,  0.38)) * rad, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.28, -0.86)) * rad, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.34, -0.80)) * rad, zRef));
-                s *= 0.2;
+        ` : `
+                // Crisp 3-tap rotated Poisson PCF (with hardware 2x2 LINEAR depth comparison = 12x effective samples)
+                float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+                float ca = cos(ang), sa = sin(ang);
+                mat2 rot = mat2(ca, -sa, sa, ca);
+                const float rad = 1.45 / 2048.0;
+                float s = texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.86,  0.25)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.65,  0.62)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.20, -0.88)) * rad, zRef));
+                s *= 0.3333333;
         `;
         const lodFadeBlock = withLodFade ? `
                 if (vFadeCode != 0) {
@@ -508,7 +498,30 @@ ${shadowBody}
             }
 
             float sampleBakedBldgShadow(vec3 worldPos, vec3 norm, float ndotl, bool isFoliage) {
-                // Only called on sun-facing surfaces (ndotl > 0.02): clean slope-scaled bias -> zero roof acne & zero wall light-leak!
+                // Check near baked shadow FIRST so foreground pixels inside blend>=0.999 skip far shadow fetches completely!
+                float nearVis = 1.0;
+                float nearBlend = 0.0;
+                if (uUseNearBakedShadows == 1) {
+                    float nOffN = isFoliage ? 0.06 : mix(0.07, 0.015, ndotl);
+                    vec4 nls = uNearBakedLightSpaceMatrix * vec4(worldPos + norm * nOffN, 1.0);
+                    vec3 nproj = (nls.xyz / nls.w) * 0.5 + 0.5;
+                    if (nproj.x > 0.003 && nproj.x < 0.997 && nproj.y > 0.003 && nproj.y < 0.997 && nproj.z > 0.0 && nproj.z < 1.0) {
+                        float edge = min(min(nproj.x, 1.0 - nproj.x), min(nproj.y, 1.0 - nproj.y));
+                        nearBlend = smoothstep(0.0, 0.14183, edge);
+                        float nzRef = nproj.z - (isFoliage ? 0.00035 : mix(0.00045, 0.00014, ndotl));
+                        ${fastShadowPcf ? `
+                        nearVis = texture(uNearBakedShadowMap, vec3(nproj.xy, nzRef));
+                        ` : `
+                        float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+                        vec2 dir = vec2(cos(ang), sin(ang)) * (1.15 / 4096.0);
+                        nearVis = 0.5 * (
+                            texture(uNearBakedShadowMap, vec3(nproj.xy + dir, nzRef)) +
+                            texture(uNearBakedShadowMap, vec3(nproj.xy - dir, nzRef))
+                        );
+                        `}
+                        if (nearBlend >= 0.999) return nearVis;
+                    }
+                }
                 float farVis = 1.0;
                 if (uUseBakedShadows == 1) {
                     float nOff = isFoliage ? 0.10 : mix(0.16, 0.03, ndotl);
@@ -516,37 +529,10 @@ ${shadowBody}
                     vec3 proj = (ls.xyz / ls.w) * 0.5 + 0.5;
                     if (proj.x > 0.002 && proj.x < 0.998 && proj.y > 0.002 && proj.y < 0.998 && proj.z > 0.0 && proj.z < 1.0) {
                         float zRef = proj.z - (isFoliage ? 0.00050 : mix(0.00075, 0.00022, ndotl));
-                        if (!isFoliage) {
-                            farVis = texture(uBakedShadowMap, vec3(proj.xy, zRef));
-                        } else {
-                            float r = 0.75 / 4096.0;
-                            farVis = texture(uBakedShadowMap, vec3(proj.xy, zRef)) * 0.50
-                                   + texture(uBakedShadowMap, vec3(proj.xy + vec2( r,  r), zRef)) * 0.25
-                                   + texture(uBakedShadowMap, vec3(proj.xy + vec2(-r, -r), zRef)) * 0.25;
-                        }
+                        farVis = texture(uBakedShadowMap, vec3(proj.xy, zRef));
                     }
                 }
-                if (uUseNearBakedShadows == 1) {
-                    float nOffN = isFoliage ? 0.06 : mix(0.07, 0.015, ndotl);
-                    vec4 nls = uNearBakedLightSpaceMatrix * vec4(worldPos + norm * nOffN, 1.0);
-                    vec3 nproj = (nls.xyz / nls.w) * 0.5 + 0.5;
-                    if (nproj.x > 0.003 && nproj.x < 0.997 && nproj.y > 0.003 && nproj.y < 0.997 && nproj.z > 0.0 && nproj.z < 1.0) {
-                        float edge = min(min(nproj.x, 1.0 - nproj.x), min(nproj.y, 1.0 - nproj.y));
-                        float blend = smoothstep(0.0, 0.14183, edge);
-                        float nzRef = nproj.z - (isFoliage ? 0.00035 : mix(0.00045, 0.00014, ndotl));
-                        float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
-                        float ca = cos(ang), sa = sin(ang);
-                        mat2 rot = mat2(ca, -sa, sa, ca);
-                        const float nRad = 1.25374 / 4096.0;
-                        float ns = texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2( 0.85,  0.30)) * nRad, nzRef))
-                                 + texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2(-0.82,  0.36)) * nRad, nzRef))
-                                 + texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2( 0.30, -0.84)) * nRad, nzRef))
-                                 + texture(uNearBakedShadowMap, vec3(nproj.xy + (rot * vec2(-0.34, -0.80)) * nRad, nzRef));
-                        ns *= 0.25;
-                        return mix(farVis, ns, blend);
-                    }
-                }
-                return farVis;
+                return mix(farVis, nearVis, nearBlend);
             }
 
             void main(void) {
@@ -589,10 +575,10 @@ ${lodFadeBlock}
                     shadowVis = min(shadowVis, terrainSunVis);
                     mapSkyAoVal = aoSample.g;
                 }
-                if (uUseShadows == 1 && rawNdotL > 0.02) {
+                ${fastShadowPcf ? "" : `if (uUseShadows == 1 && rawNdotL > 0.02) {
                     highp float dynVis = sampleBldgShadow(vWorldPos, norm, rawNdotL);
                     shadowVis = min(shadowVis, dynVis);
-                }
+                }`}
                 if (uUseBakedShadows == 1 || uUseNearBakedShadows == 1 || uUseShadows == 1 || uUseMapSkyAo == 1) {
                     sunDiff *= shadowVis;
                 }
@@ -608,7 +594,7 @@ ${lodFadeBlock}
                 if (uUseMapSkyAo == 1) {
                     ambient *= mix(0.62, 1.0, mapSkyAoVal);
                 }
-                if (uUseVertexAO == 1 && vVertexAO > 0.002) {
+                if (uUseVertexAO == 1 && !isFoliage && ${withAlphaDiscard ? "false" : "true"} && vVertexAO > 0.002) {
                     // Match SSAO distance fade (140..290m) so AO has a consistent distance limit in both modes
                     highp float aoDist = length(uCameraPos - vWorldPos);
                     highp float aoFade = 1.0 - smoothstep(140.0, 290.0, aoDist);
@@ -642,7 +628,8 @@ ${lodFadeBlock}
                     finalCol = mix(finalCol, fogTint, fogAmt);
                 }
 
-                fragColor = vec4(finalCol, 1.0);
+                // Alpha channel marks AO eligibility: 0.0 for trees/foliage/alpha-cutouts (immune to SSAO/HBAO/GTAO!), 1.0 for solid structures
+                fragColor = vec4(finalCol, ${withAlphaDiscard ? "0.0" : "(uPassMode == 2 ? 0.0 : 1.0)"});
             }
         `;
     }
@@ -2333,10 +2320,11 @@ ${lodFadeBlock}
         st[13] = fox; st[14] = foy; st[15] = foz;
         texEntry.cullDirty = false;
 
-        // 0=Very Low (2.20x), 1=Low (1.65x original), 2=Balanced (1.0x), 3=High (~1.8x further), 4=Ultra (~5x further, no micro-cull)
-        const presetScales = [2.20013, 1.65096, 1.00093, 0.55023, 0.20052];
+        // 0=Very Low (2.20x), 1=Low (1.65x), 2=Balanced (1.0x), 3=High (~1.25x further), 4=Ultra (~1.4x further, crisp close/mid, clean chunk merge far)
+        const presetScales = [2.20013, 1.65096, 1.00093, 0.82, 0.72];
         const rScale = presetScales[lodPreset];
-        const disableMicroCull = (lodPreset === 4);
+        const chunkScale = Math.max(rScale, 0.92);
+        const disableMicroCull = false;
 
         const planes = texEntry.frustumPlanes;
         this._extractFrustumPlanes(projMat, viewMat, planes);
@@ -2406,9 +2394,9 @@ ${lodFadeBlock}
                     continue;
                 }
 
-                const cThresh = (chunk.wasChunkMode ? 0.037 : 0.032) * rScale;
-                const cThreshLod3 = 0.019 * rScale;
-                const cThreshLod4 = 0.0095 * rScale;
+                const cThresh = (chunk.wasChunkMode ? 0.037 : 0.032) * chunkScale;
+                const cThreshLod3 = 0.021 * chunkScale;
+                const cThreshLod4 = 0.0115 * chunkScale;
                 if (cRatio < cThresh) {
                     chunk.wasChunkMode = true;
                     chunk.activeMode = 2;
@@ -2417,6 +2405,7 @@ ${lodFadeBlock}
                         chunkOpaqueBatches.push({
                             indexOffsetBytes: chunk.lod4OffsetBytes,
                             indexCount: chunk.lod4Count,
+                            minDist,
                             minX: chunk.minX, maxX: chunk.maxX,
                             minZ: chunk.minZ, maxZ: chunk.maxZ
                         });
@@ -2424,6 +2413,7 @@ ${lodFadeBlock}
                         chunkOpaqueBatches.push({
                             indexOffsetBytes: chunk.lod3OffsetBytes,
                             indexCount: chunk.lod3Count,
+                            minDist,
                             minX: chunk.minX, maxX: chunk.maxX,
                             minZ: chunk.minZ, maxZ: chunk.maxZ
                         });
@@ -2432,6 +2422,7 @@ ${lodFadeBlock}
                             chunkOpaqueBatches.push({
                                 indexOffsetBytes: chunk.opOffsetBytes,
                                 indexCount: chunk.opCount,
+                                minDist,
                                 minX: chunk.minX, maxX: chunk.maxX,
                                 minZ: chunk.minZ, maxZ: chunk.maxZ
                             });
@@ -2440,6 +2431,7 @@ ${lodFadeBlock}
                             chunkAlphaBatches.push({
                                 indexOffsetBytes: chunk.alOffsetBytes,
                                 indexCount: chunk.alCount,
+                                minDist,
                                 minX: chunk.minX, maxX: chunk.maxX,
                                 minZ: chunk.minZ, maxZ: chunk.maxZ
                             });
@@ -2522,10 +2514,10 @@ ${lodFadeBlock}
                 let cutoff = 0.0;
 
                 if (cat === 1) {
-                    // Trees
-                    t0Low = 0.036 * rScale; t0High = 0.042 * rScale;
-                    t1Low = 0.0115 * rScale; t1High = 0.0135 * rScale;
-                    cutoff = (topDownMode ? ((ir < 2.2) ? 0.0010 : 0.0006) : 0.0007) * rScale;
+                    // Trees: crisp LOD0/LOD1 up close, transition cleanly to lightweight LOD2 far away
+                    t0Low = 0.068 * rScale; t0High = 0.078 * rScale;
+                    t1Low = 0.024 * rScale; t1High = 0.029 * rScale;
+                    cutoff = (topDownMode ? ((ir < 2.2) ? 0.0028 : 0.0016) : 0.0024) * rScale;
                     const t0 = (prevLod === 0) ? t0Low : t0High;
                     const t1 = (prevLod <= 1) ? t1Low : t1High;
                     if (effRatio >= t0) lod = 0;
@@ -2533,10 +2525,10 @@ ${lodFadeBlock}
                     else if (effRatio >= cutoff) lod = 2;
                     else continue;
                 } else if (cat === 2) {
-                    // Bushes
-                    t0Low = 0.021 * rScale; t0High = 0.025 * rScale;
-                    t1Low = 0.0068 * rScale; t1High = 0.0080 * rScale;
-                    cutoff = (topDownMode ? 0.00025 : 0.00030) * rScale;
+                    // Bushes: cull sub-pixel shrubs beyond ~1km to prevent massive foliage overdraw
+                    t0Low = 0.032 * rScale; t0High = 0.038 * rScale;
+                    t1Low = 0.012 * rScale; t1High = 0.015 * rScale;
+                    cutoff = (topDownMode ? 0.0032 : 0.0042) * rScale;
                     const t0 = (prevLod === 0) ? t0Low : t0High;
                     const t1 = (prevLod <= 1) ? t1Low : t1High;
                     if (effRatio >= t0) lod = 0;
@@ -2562,8 +2554,8 @@ ${lodFadeBlock}
                         // Buildings, linear infrastructure, and Ultra micro-props
                         const structR = Math.min(ir, 8.0);
                         effRatio = (structR / dist) * projScale;
-                        t0Low = 0.052 * rScale; t0High = 0.060 * rScale;
-                        t1Low = 0.032 * rScale; t1High = 0.037 * rScale;
+                        t0Low = 0.068 * rScale; t0High = 0.078 * rScale;
+                        t1Low = 0.036 * rScale; t1High = 0.042 * rScale;
                         cutoff = (disableMicroCull && tmpl.isMicroProp)
                             ? 0.0004
                             : ((topDownMode ? ((ir < 1.8) ? 0.0009 : 0.0006) : 0.0006) * rScale);
@@ -2682,15 +2674,15 @@ ${lodFadeBlock}
             );
             gl.bindTexture(gl.TEXTURE_2D, null);
 
-            for (let tIdx = 0; tIdx < tmplList.length; tIdx++) {
-                const lods = tmplList[tIdx].lods;
-                for (let lod = 0; lod < 3; lod++) {
+            // Emit opaqueBatches in strict Front-to-Back LOD order (LOD0 -> LOD1 -> LOD2) to maximize Hardware Early-Z!
+            for (let lod = 0; lod < 3; lod++) {
+                for (let tIdx = 0; tIdx < tmplList.length; tIdx++) {
                     const b = tIdx * 3 + lod;
                     const instCount = bucketCounts[b];
                     if (instCount === 0) continue;
 
                     const baseInstance = bucketOffsets[b];
-                    const range = lods[lod];
+                    const range = tmplList[tIdx].lods[lod];
                     const opStart = range[0], opCount = range[1];
                     const alStart = range[2], alCount = range[3];
 
@@ -2708,6 +2700,11 @@ ${lodFadeBlock}
                     }
                 }
             }
+        }
+
+        // Sort distant 256m static chunks Front-to-Back for Hardware Early-Z!
+        if (chunkOpaqueBatches.length > 1) {
+            chunkOpaqueBatches.sort((a, b) => a.minDist - b.minDist);
         }
 
         texEntry.opaqueBatches = opaqueBatches;
@@ -3594,8 +3591,9 @@ ${lodFadeBlock}
         const useStructColors = (typeof options_StructureColors !== "undefined" && options_StructureColors) ? 1 : 0;
         const sunDir = (typeof renderer3d.getMapSunDirection === "function") ? renderer3d.getMapSunDirection() : [0.4508, 0.8515, -0.3005];
         const useShadows = !!(renderer3d.shadowsActiveThisFrame && renderer3d.shadowDepthTex);
-        // Combined Ambient Occlusion toggle activates both real-time SSAO and baked Vertex AO
-        const useVertexAO = (typeof options_3dAoSsao !== "undefined" && options_3dAoSsao) ? 1 : 0;
+        // Vertex AO is active for Vertex AO (1), SSAO (2), HBAO (3), and GTAO (4)
+        const aoModeNow = (typeof options_3dAoMode !== "undefined") ? (parseInt(options_3dAoMode, 10) || 0) : ((typeof options_3dAoSsao !== "undefined" && options_3dAoSsao) ? 2 : 0);
+        const useVertexAO = (aoModeNow >= 1) ? 1 : 0;
         const usePrRefl = (typeof options_3dPrReflections !== "undefined" && !!options_3dPrReflections) ? 1 : 0;
         const windTime = (typeof options_3dWind !== "undefined" && !!options_3dWind) ? ((performance.now() * 0.001) % 10000.0 + 0.01) : 0.0;
         const cam = renderer3d.cameraPos;
@@ -3692,7 +3690,7 @@ ${lodFadeBlock}
             const projScale = Math.max(1.0, projMat[5] || 1.0);
             // Respect the Detail Distance slider (0=Very Low .. 4=Ultra) even when textures are OFF!
             const lodPreset = (typeof options_LodDistancePreset !== "undefined") ? Math.max(0, Math.min(4, Math.round(options_LodDistancePreset))) : 2;
-            const distMul = [0.60, 0.80, 1.0, 1.45, 2.40][lodPreset] * (renderer3d.isTopDown ? 1.35 : 1.0) * projScale;
+            const distMul = [0.60, 0.80, 1.0, 1.35, 1.75][lodPreset] * (renderer3d.isTopDown ? 1.35 : 1.0) * projScale;
             const d1 = 155.0 * distMul;
             const d2 = 340.0 * distMul;
             const d3 = 680.0 * distMul;
@@ -3775,7 +3773,12 @@ ${lodFadeBlock}
                 gl.activeTexture(gl.TEXTURE2);
                 gl.bindTexture(gl.TEXTURE_2D, texEntry.visibleIdsTex);
 
-                // 1. Opaque Pass (Instanced LOD0/LOD1 + 256m Static Chunks for distant LOD2) — True Hardware Early-Z active!
+                // 1. Opaque Pass (Instanced LOD0/LOD1 + 256m Static Chunks for distant LOD2) — True Hardware Early-Z + Backface Culling!
+                // Note: texEntry world matrix negates Z (det = -1), so outward-facing opaque faces are CW (gl_FrontFacing == false -> cull FRONT).
+                const prevCullOpaque = gl.isEnabled(gl.CULL_FACE);
+                gl.enable(gl.CULL_FACE);
+                gl.cullFace(gl.FRONT);
+
                 if (opBatches.length > 0 || l2Batches.length > 0) {
                     gl.bindVertexArray(texEntry.vao);
                     let anyFadingOp = false;
@@ -3830,6 +3833,30 @@ ${lodFadeBlock}
                     }
                 }
 
+                if (this._multiDrawExt === undefined) {
+                    this._multiDrawExt = gl.getExtension("WEBGL_multi_draw") || null;
+                }
+                const drawChunkList = (list) => {
+                    const n = list.length;
+                    if (this._multiDrawExt && n > 1) {
+                        if (!this._mdCounts || this._mdCounts.length < n) {
+                            const cap = Math.max(64, n * 2);
+                            this._mdCounts = new Int32Array(cap);
+                            this._mdOffsets = new Int32Array(cap);
+                        }
+                        for (let i = 0; i < n; i++) {
+                            this._mdCounts[i] = list[i].indexCount;
+                            this._mdOffsets[i] = list[i].indexOffsetBytes;
+                        }
+                        this._multiDrawExt.multiDrawElementsWEBGL(gl.TRIANGLES, this._mdCounts, 0, gl.UNSIGNED_INT, this._mdOffsets, 0, n);
+                    } else {
+                        for (let i = 0; i < n; i++) {
+                            const cb = list[i];
+                            gl.drawElements(gl.TRIANGLES, cb.indexCount, gl.UNSIGNED_INT, cb.indexOffsetBytes);
+                        }
+                    }
+                };
+
                 if (chunkOpBatches.length > 0 && texEntry.chunkVao && this.chunkOpaqueProgram) {
                     gl.bindVertexArray(texEntry.chunkVao);
                     const progInfo = this.chunkOpaqueProgram;
@@ -3840,11 +3867,15 @@ ${lodFadeBlock}
                     gl.uniform1i(progInfo.uUseStructureColors, useStructColors);
                     gl.uniform1i(progInfo.uPassMode, 0);
                     bindLightingUniforms(progInfo);
-                    for (let i = 0; i < chunkOpBatches.length; i++) {
-                        const cb = chunkOpBatches[i];
-                        gl.drawElements(gl.TRIANGLES, cb.indexCount, gl.UNSIGNED_INT, cb.indexOffsetBytes);
-                    }
+                    // Distant static chunks (>240m): skip near shadow box, close-range reflections & vertex AO
+                    if (progInfo.uUseNearBakedShadows !== null && progInfo.uUseNearBakedShadows !== undefined) gl.uniform1i(progInfo.uUseNearBakedShadows, 0);
+                    if (progInfo.uUsePrReflections !== null && progInfo.uUsePrReflections !== undefined) gl.uniform1i(progInfo.uUsePrReflections, 0);
+                    if (progInfo.uUseVertexAO !== null && progInfo.uUseVertexAO !== undefined) gl.uniform1i(progInfo.uUseVertexAO, 0);
+                    drawChunkList(chunkOpBatches);
                 }
+
+                gl.cullFace(gl.BACK);
+                if (!prevCullOpaque) gl.disable(gl.CULL_FACE);
 
                 // 2. Alpha-Cutout Pass (Double-sided leaf cards, gratings, chainlink fences, railings, ladders)
                 if ((alBatches.length > 0 && this.texAlphaProgram) || (chunkAlBatches.length > 0 && texEntry.chunkVao && this.chunkAlphaProgram)) {
@@ -3881,11 +3912,10 @@ ${lodFadeBlock}
                         gl.uniform1i(progInfo.uUseStructureColors, useStructColors);
                         gl.uniform1i(progInfo.uPassMode, 0);
                         bindLightingUniforms(progInfo);
-
-                        for (let i = 0; i < chunkAlBatches.length; i++) {
-                            const cb = chunkAlBatches[i];
-                            gl.drawElements(gl.TRIANGLES, cb.indexCount, gl.UNSIGNED_INT, cb.indexOffsetBytes);
-                        }
+                        if (progInfo.uUseNearBakedShadows !== null && progInfo.uUseNearBakedShadows !== undefined) gl.uniform1i(progInfo.uUseNearBakedShadows, 0);
+                        if (progInfo.uUsePrReflections !== null && progInfo.uUsePrReflections !== undefined) gl.uniform1i(progInfo.uUsePrReflections, 0);
+                        if (progInfo.uUseVertexAO !== null && progInfo.uUseVertexAO !== undefined) gl.uniform1i(progInfo.uUseVertexAO, 0);
+                        drawChunkList(chunkAlBatches);
                     }
 
                     if (wasCullEnabled) gl.enable(gl.CULL_FACE);
@@ -4300,21 +4330,21 @@ ${lodFadeBlock}
         const hasTerrainDepth = !!(typeof terrainRenderer !== "undefined" && terrainRenderer && terrainRenderer.segments && terrainRenderer.segments.length > 0);
         const baseSig = `${mapKey || ""}|tex:${useInstancedTex ? 1 : 0}|trn:${hasTerrainDepth ? 1 : 0}|${sLen}|${tLen}|${nInst}|${sunDir[0].toFixed(3)},${sunDir[1].toFixed(3)},${sunDir[2].toFixed(3)}`;
 
-        // Focus 55m ahead of camera along horizontal view direction so near 4096 cache covers ~165m forward!
-        const yaw = (typeof renderer3d !== "undefined" && renderer3d && typeof renderer3d.cameraYaw === "number") ? renderer3d.cameraYaw : 0.0;
-        const fx = cam[0] + Math.sin(yaw) * 55.0;
+        // Center near baked shadow cache directly on camera (±120m = 240m box, 56m hysteresis):
+        // Rotating 360° in place triggers ZERO re-bakes and eliminates the inverted yaw X-sign bug!
+        const fx = cam[0];
         const fy = cam[1];
-        const fz = cam[2] - Math.cos(yaw) * 55.0;
+        const fz = cam[2];
         if (this.nearBakedShadowReady && this._nearBakedSig === baseSig && this._nearBakedCenter) {
             const dx = fx - this._nearBakedCenter[0];
             const dz = fz - this._nearBakedCenter[2];
-            if (dx * dx + dz * dz < 42.0 * 42.0) {
-                return; // Zero per-frame cost while focus stays within 42m of cached center!
+            if (dx * dx + dz * dz < 56.0 * 56.0) {
+                return; // Zero per-frame cost while camera stays within 56m of cached center!
             }
         }
 
-        const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
-        const nearSize = (maxTex >= 4096) ? 4096 : 2048;
+        // 2048x2048 over 240m = 11.7cm/texel (4x faster bake, -48 MB VRAM, crisp with hardware 2x2 PCF!)
+        const nearSize = 2048;
         if (!this.nearBakedShadowFbo || !this.nearBakedShadowTex || this.nearBakedShadowSize !== nearSize) {
             if (this.nearBakedShadowTex) gl.deleteTexture(this.nearBakedShadowTex);
             if (this.nearBakedShadowFbo) gl.deleteFramebuffer(this.nearBakedShadowFbo);
@@ -4343,23 +4373,26 @@ ${lodFadeBlock}
             }
         }
 
-        const halfExt = 110.0; // 220m x 220m -> 5.3cm/texel at 4096px, covers ~165m ahead of camera!
+        const halfExt = 120.0; // 240m x 240m -> 11.7cm/texel at 2048px, 0 re-bakes on camera rotation!
         const up = (Math.abs(sunDir[1]) > 0.97) ? [0, 0, 1] : [0, 1, 0];
-        const lightView = mat4.lookAt(
-            mat4.create(),
+        if (!this._nearLightViewMat) this._nearLightViewMat = mat4.create();
+        if (!this._nearLightProjMat) this._nearLightProjMat = mat4.create();
+        mat4.lookAt(
+            this._nearLightViewMat,
             [fx + sunDir[0] * 180.0, fy + sunDir[1] * 180.0, fz + sunDir[2] * 180.0],
             [fx, fy, fz],
             up
         );
-        const lightProj = mat4.ortho(mat4.create(), -halfExt, halfExt, -halfExt, halfExt, 1.0, 420.0);
+        mat4.ortho(this._nearLightProjMat, -halfExt, halfExt, -halfExt, halfExt, 1.0, 420.0);
         if (!this.nearBakedLightViewProjMatrix) this.nearBakedLightViewProjMatrix = mat4.create();
-        mat4.multiply(this.nearBakedLightViewProjMatrix, lightProj, lightView);
+        mat4.multiply(this.nearBakedLightViewProjMatrix, this._nearLightProjMat, this._nearLightViewMat);
 
-        const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
-        const prevViewport = gl.getParameter(gl.VIEWPORT);
-        const prevBlend = gl.isEnabled(gl.BLEND);
-        const prevPolyOff = gl.isEnabled(gl.POLYGON_OFFSET_FILL);
-        const prevCull = gl.isEnabled(gl.CULL_FACE);
+        // Avoid 5 synchronous gl.getParameter/gl.isEnabled stalls: restore directly from renderer3d's tracked scene FBO & viewport!
+        const restoreFbo = (typeof renderer3d !== "undefined" && renderer3d && renderer3d._activeSceneFbo !== undefined)
+            ? renderer3d._activeSceneFbo
+            : null;
+        const restoreW = (typeof renderer3d !== "undefined" && renderer3d && renderer3d.canvas) ? renderer3d.canvas.width : gl.drawingBufferWidth;
+        const restoreH = (typeof renderer3d !== "undefined" && renderer3d && renderer3d.canvas) ? renderer3d.canvas.height : gl.drawingBufferHeight;
 
         gl.bindVertexArray(null);
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.nearBakedShadowFbo);
@@ -4409,32 +4442,84 @@ ${lodFadeBlock}
             const sx = texEntry.instSphereX;
             const sz = texEntry.instSphereZ;
             const sr = texEntry.instSphereR;
-            const counts = new Int32Array(tmplList.length);
-            const nearIds = [];
-            for (let i = 0; i < nInst; i++) {
-                const r = sr[i];
-                if (sx[i] + r < minX || sx[i] - r > maxX || sz[i] + r < minZ || sz[i] - r > maxZ) continue;
-                counts[instTmpl[i]]++;
-                nearIds.push(i);
+            const tLen = tmplList.length;
+            if (!this._nearCounts || this._nearCounts.length < tLen) {
+                this._nearCounts = new Int32Array(tLen);
+                this._nearOffsets = new Int32Array(tLen);
+                this._nearCursors = new Int32Array(tLen);
             }
-            if (nearIds.length > 0) {
-                const offsets = new Int32Array(tmplList.length);
-                const cursors = new Int32Array(tmplList.length);
+            const counts = this._nearCounts;
+            const offsets = this._nearOffsets;
+            const cursors = this._nearCursors;
+            counts.fill(0, 0, tLen);
+
+            if (!this._nearIdsBuf || this._nearIdsBuf.length < nInst) {
+                this._nearIdsBuf = new Int32Array(nInst);
+            }
+            const nearIds = this._nearIdsBuf;
+            let nearCount = 0;
+
+            // Spatial cell culling (128m cells) avoids scanning all nInst instances across 4km maps!
+            const cells = texEntry.cells;
+            if (cells && cells.length > 0) {
+                for (let c = 0; c < cells.length; c++) {
+                    const cell = cells[c];
+                    if (cell.maxX < minX || cell.minX > maxX || cell.maxZ < minZ || cell.minZ > maxZ) continue;
+                    const idxs = cell.indices;
+                    for (let k = 0; k < idxs.length; k++) {
+                        const i = idxs[k];
+                        const r = sr[i];
+                        if (sx[i] + r < minX || sx[i] - r > maxX || sz[i] + r < minZ || sz[i] - r > maxZ) continue;
+                        const tIdx = instTmpl[i];
+                        if (tmplList[tIdx].isMicroProp) continue;
+                        counts[tIdx]++;
+                        nearIds[nearCount++] = i;
+                    }
+                }
+            } else {
+                for (let i = 0; i < nInst; i++) {
+                    const r = sr[i];
+                    if (sx[i] + r < minX || sx[i] - r > maxX || sz[i] + r < minZ || sz[i] - r > maxZ) continue;
+                    const tIdx = instTmpl[i];
+                    if (tmplList[tIdx].isMicroProp) continue;
+                    counts[tIdx]++;
+                    nearIds[nearCount++] = i;
+                }
+            }
+
+            if (nearCount > 0) {
                 let runOff = 0;
-                for (let t = 0; t < tmplList.length; t++) {
+                for (let t = 0; t < tLen; t++) {
                     offsets[t] = runOff;
                     cursors[t] = runOff;
                     runOff += counts[t];
                 }
-                const visBuf = texEntry.visibleIdsBuf;
-                for (let k = 0; k < nearIds.length; k++) {
-                    const i = nearIds[k];
-                    visBuf[cursors[instTmpl[i]]++] = i;
-                }
                 const rowsUsed = Math.max(1, Math.ceil(runOff / 1024));
+                const bufNeeded = rowsUsed * 1024;
+                if (!texEntry.nearShadowIdsBuf || texEntry.nearShadowIdsBuf.length < bufNeeded) {
+                    texEntry.nearShadowIdsBuf = new Int32Array(Math.max(bufNeeded, texEntry.visibleIdsBuf.length));
+                }
+                if (!texEntry.nearShadowIdsTex) {
+                    const visRows = Math.max(1, Math.ceil(texEntry.visibleIdsBuf.length / 1024));
+                    const nt = gl.createTexture();
+                    gl.bindTexture(gl.TEXTURE_2D, nt);
+                    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R32I, 1024, visRows);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                    gl.bindTexture(gl.TEXTURE_2D, null);
+                    texEntry.nearShadowIdsTex = nt;
+                }
+                const nearVisBuf = texEntry.nearShadowIdsBuf;
+                for (let k = 0; k < nearCount; k++) {
+                    const i = nearIds[k];
+                    nearVisBuf[cursors[instTmpl[i]]++] = i;
+                }
+                // Dedicated nearShadowIdsTex: NEVER overwrites visibleIdsTex and NEVER forces texEntry.cullDirty!
                 gl.activeTexture(gl.TEXTURE2);
-                gl.bindTexture(gl.TEXTURE_2D, texEntry.visibleIdsTex);
-                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1024, rowsUsed, gl.RED_INTEGER, gl.INT, visBuf.subarray(0, rowsUsed * 1024));
+                gl.bindTexture(gl.TEXTURE_2D, texEntry.nearShadowIdsTex);
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1024, rowsUsed, gl.RED_INTEGER, gl.INT, nearVisBuf.subarray(0, rowsUsed * 1024));
                 gl.activeTexture(gl.TEXTURE1);
                 gl.bindTexture(gl.TEXTURE_2D, texEntry.instanceDataTex);
 
@@ -4444,7 +4529,7 @@ ${lodFadeBlock}
                 gl.uniformMatrix4fv(ip.uLightSpaceMatrix, false, this.nearBakedLightViewProjMatrix);
                 gl.uniform1i(ip.uInstanceDataTex, 1);
                 gl.uniform1i(ip.uVisibleIdsTex, 2);
-                for (let t = 0; t < tmplList.length; t++) {
+                for (let t = 0; t < tLen; t++) {
                     if (counts[t] === 0) continue;
                     const r0 = tmplList[t].lods[0];
                     if (r0 && r0[1] > 0) {
@@ -4461,7 +4546,7 @@ ${lodFadeBlock}
                     gl.uniform1i(iap.uTexArray, 0);
                     gl.uniform1i(iap.uInstanceDataTex, 1);
                     gl.uniform1i(iap.uVisibleIdsTex, 2);
-                    for (let t = 0; t < tmplList.length; t++) {
+                    for (let t = 0; t < tLen; t++) {
                         if (counts[t] === 0) continue;
                         const r0 = tmplList[t].lods[0];
                         if (r0 && r0[3] > 0) {
@@ -4471,16 +4556,14 @@ ${lodFadeBlock}
                     }
                 }
                 gl.bindVertexArray(null);
-                texEntry.cullDirty = true;
             }
         }
 
         gl.colorMask(true, true, true, true);
-        if (prevCull) gl.enable(gl.CULL_FACE);
-        if (!prevPolyOff) gl.disable(gl.POLYGON_OFFSET_FILL);
-        if (prevBlend) gl.enable(gl.BLEND);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
-        gl.viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        gl.disable(gl.BLEND);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, restoreFbo);
+        gl.viewport(0, 0, restoreW, restoreH);
 
         this.nearBakedShadowReady = true;
         this._nearBakedSig = baseSig;

@@ -464,19 +464,35 @@ class AnalyserTimeline {
 	}
 
 	updateClockDisplay() {
-		const el = document.getElementById("timelineClockDisplay");
-		if (el) {
-			const curStr = (typeof getTimeStringOfTick === "function") ? getTimeStringOfTick(Tick_Current || 0) : "00:00";
-			const maxTick = (typeof Tick_Count !== "undefined" && Tick_Count > 0) ? Math.max(0, Tick_Count - 1) : 0;
-			const totStr = (typeof getTimeStringOfTick === "function") ? getTimeStringOfTick(maxTick) : "00:00";
-			el.textContent = `${curStr} / ${totStr}`;
+		const curTick = (typeof Tick_Current !== "undefined") ? (Tick_Current || 0) : 0;
+		const maxTick = (typeof Tick_Count !== "undefined" && Tick_Count > 0) ? Math.max(0, Tick_Count - 1) : 0;
+		const tickChanged = (curTick !== this._lastClockCurTick || maxTick !== this._lastClockMaxTick);
+		if (tickChanged) {
+			this._lastClockCurTick = curTick;
+			this._lastClockMaxTick = maxTick;
+			if (!this._clockEl) this._clockEl = document.getElementById("timelineClockDisplay");
+			if (this._clockEl) {
+				const curStr = (typeof getTimeStringOfTick === "function") ? getTimeStringOfTick(curTick) : "00:00";
+				const totStr = (typeof getTimeStringOfTick === "function") ? getTimeStringOfTick(maxTick) : "00:00";
+				const txt = `${curStr} / ${totStr}`;
+				if (txt !== this._lastClockTxt) {
+					this._lastClockTxt = txt;
+					this._clockEl.textContent = txt;
+				}
+			}
+			if (!this._tkBadgeEl) this._tkBadgeEl = document.getElementById("tlTicketsScoreBadge");
+			if (this._tkBadgeEl) {
+				const tkNow = this.getTicketsAtTick(curTick);
+				if (tkNow.t1 !== this._lastTk1 || tkNow.t2 !== this._lastTk2) {
+					this._lastTk1 = tkNow.t1;
+					this._lastTk2 = tkNow.t2;
+					this._tkBadgeEl.innerHTML = `<span style="color:#FF3300;">${tkNow.t1}</span>/<span style="color:#2299FF;">${tkNow.t2}</span>`;
+				}
+			}
+			this.updatePlayheadPosition();
+		} else if (this._playheadMetricsDirty) {
+			this.updatePlayheadPosition();
 		}
-		const tkBadge = document.getElementById("tlTicketsScoreBadge");
-		if (tkBadge) {
-			const tkNow = this.getTicketsAtTick(Tick_Current || 0);
-			tkBadge.innerHTML = `<span style="color:#FF3300;">${tkNow.t1}</span>/<span style="color:#2299FF;">${tkNow.t2}</span>`;
-		}
-		this.updatePlayheadPosition();
 	}
 
 	_getI18n() {
@@ -496,14 +512,29 @@ class AnalyserTimeline {
 	}
 
 	updatePlayheadPosition() {
-		const playhead = document.getElementById("timelineLanesPlayhead");
-		const playBar = document.getElementById("playBar");
-		const lanesContainer = document.getElementById("timelineLanesContainer");
+		if (!this._playheadEl) this._playheadEl = document.getElementById("timelineLanesPlayhead");
+		if (!this._playBarEl) this._playBarEl = document.getElementById("playBar");
+		if (!this._lanesContainerEl) this._lanesContainerEl = document.getElementById("timelineLanesContainer");
+		const playhead = this._playheadEl;
+		const playBar = this._playBarEl;
+		const lanesContainer = this._lanesContainerEl;
 		if (!playhead || !playBar || !lanesContainer || lanesContainer.style.display === "none") return;
 
-		const barRect = playBar.getBoundingClientRect();
-		const contRect = lanesContainer.getBoundingClientRect();
-		if (barRect.width <= 16) return;
+		if (!this._playheadResizeBound) {
+			this._playheadResizeBound = true;
+			this._playheadMetricsDirty = true;
+			window.addEventListener("resize", () => { this._playheadMetricsDirty = true; });
+		}
+		if (this._playheadMetricsDirty || !this._cachedPlayheadMetrics) {
+			const barRect = playBar.getBoundingClientRect();
+			const contRect = lanesContainer.getBoundingClientRect();
+			if (barRect.width <= 16) return;
+			this._cachedPlayheadMetrics = {
+				leftOff: (barRect.left - contRect.left) + 5,
+				usableW: barRect.width - 10
+			};
+			this._playheadMetricsDirty = false;
+		}
 
 		const minV = Number(playBar.min) || 0;
 		const maxV = Number(playBar.max) || 1;
@@ -511,9 +542,11 @@ class AnalyserTimeline {
 		const span = Math.max(1, maxV - minV);
 		const ratio = Math.max(0, Math.min(1, (curV - minV) / span));
 
-		const usableW = barRect.width - 10;
-		const centerPx = (barRect.left - contRect.left) + 5 + ratio * usableW;
-		playhead.style.left = (Math.round(centerPx) - 1) + "px";
+		const px = Math.round(this._cachedPlayheadMetrics.leftOff + ratio * this._cachedPlayheadMetrics.usableW) - 1;
+		if (px !== this._lastPlayheadPx) {
+			this._lastPlayheadPx = px;
+			playhead.style.left = px + "px";
+		}
 	}
 
 	getTicketsAtTick(targetTick) {

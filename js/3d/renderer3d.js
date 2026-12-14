@@ -274,9 +274,26 @@ class Renderer3d extends Initializable {
         return bestEntity;
     }
 
-    _updateRenderingSize() {
+    _updateRenderingSize(force = false) {
         if (!this.mapDiv) this.mapDiv = document.querySelector("#renderers");
         if (!this.canvas) this.canvas = document.querySelector("#map3d");
+        if (!this._resizeObserverBound && this.mapDiv) {
+            this._resizeObserverBound = true;
+            this._resizeDirty = true;
+            if (typeof ResizeObserver !== "undefined") {
+                this._resizeObserver = new ResizeObserver(() => {
+                    this._resizeDirty = true;
+                });
+                this._resizeObserver.observe(this.mapDiv);
+            }
+            window.addEventListener("resize", () => {
+                this._resizeDirty = true;
+            });
+        }
+        if (!force && !this._resizeDirty && this.canvas && this.canvas.width > 0 && this.canvas.height > 0) {
+            return;
+        }
+        this._resizeDirty = false;
         const w = (this.mapDiv && this.mapDiv.clientWidth) ? this.mapDiv.clientWidth : (window.innerWidth || 800);
         const h = (this.mapDiv && this.mapDiv.clientHeight) ? this.mapDiv.clientHeight : (window.innerHeight || 600);
         if (this.canvas && (this.canvas.width !== w || this.canvas.height !== h)) {
@@ -306,7 +323,48 @@ class Renderer3d extends Initializable {
         return shader;
     }
 
+    _updateFrameCameraCache() {
+        if (!this._frameViewMat) {
+            this._frameViewMat = mat4.create();
+            this._frameProjMat = mat4.create();
+            this._frameViewProjMat = mat4.create();
+            this._frameQuat = quat.create();
+            this._frameFwd = vec3.create();
+            this._frameUp = vec3.create();
+            this._frameTarget = vec3.create();
+            this._frameEye = vec3.create();
+            this._frameTopUp = vec3.fromValues(0, 0, -1);
+        }
+        if (this.isTopDown) {
+            vec3.set(this._frameEye, this.cameraPos[0], this.cameraPos[1], this.cameraPos[2]);
+            vec3.set(this._frameTarget, this.cameraPos[0], 0, this.cameraPos[2]);
+            mat4.lookAt(this._frameViewMat, this._frameEye, this._frameTarget, this._frameTopUp);
+        } else {
+            if (this._fpvViewQuat && this.isFirstPersonActive()) {
+                quat.copy(this._frameQuat, this._fpvViewQuat);
+            } else {
+                quat.fromEuler(this._frameQuat, this.cameraPitch, this.cameraYaw, 0);
+            }
+            vec3.set(this._frameFwd, 0, 0, -1);
+            vec3.transformQuat(this._frameFwd, this._frameFwd, this._frameQuat);
+            vec3.set(this._frameUp, 0, 1, 0);
+            vec3.transformQuat(this._frameUp, this._frameUp, this._frameQuat);
+            vec3.add(this._frameTarget, this.cameraPos, this._frameFwd);
+            mat4.lookAt(this._frameViewMat, this.cameraPos, this._frameTarget, this._frameUp);
+        }
+        const fieldOfView = this.fov * Math.PI / 180;
+        const zNear = this.getCamNear();
+        const zFar = this.getCamFar();
+        this._frameCamNear = zNear;
+        this._frameCamFar = zFar;
+        mat4.perspective(this._frameProjMat, fieldOfView, this.aspect, zNear, zFar);
+        mat4.multiply(this._frameViewProjMat, this._frameProjMat, this._frameViewMat);
+    }
+
     getCurrentViewMatrix() {
+        if (this._inDrawFrame && this._frameViewMat) {
+            return this._frameViewMat;
+        }
         if (this.isTopDown) {
             const eye = vec3.fromValues(this.cameraPos[0], this.cameraPos[1], this.cameraPos[2]);
             const target = vec3.fromValues(this.cameraPos[0], 0, this.cameraPos[2]);
@@ -362,6 +420,9 @@ class Renderer3d extends Initializable {
     }
 
     getCurrentProjectionMatrix() {
+        if (this._inDrawFrame && this._frameProjMat) {
+            return this._frameProjMat;
+        }
         const fieldOfView = this.fov * Math.PI / 180;
         const zNear = this.getCamNear();
         const zFar = this.getCamFar(); // 20km view distance prevents terrain horizon clipping
@@ -1160,6 +1221,10 @@ class Renderer3d extends Initializable {
         }
         const gl = this.gl;
 
+        // Precompute camera matrices ONCE per frame into reusable Float32Arrays (saves ~1,200 allocations/frame!)
+        this._updateFrameCameraCache();
+        this._inDrawFrame = true;
+
         // Compute active 1:1 fog state up front so both shadow pass & building culling can use fog-wall culling
         const fogEnabled = (typeof options_3dFog !== "undefined" && !!options_3dFog);
         const playerFogOrigin = (fogEnabled && typeof options_3dFogOnPlayer !== "undefined" && !!options_3dFogOnPlayer)
@@ -1179,7 +1244,8 @@ class Renderer3d extends Initializable {
         const wantMsaa = (aaMode === 2 || aaMode === 3);
         const wantFxaa = (aaMode === 1 || aaMode === 3);
         const wantBloom = (typeof options_3dBloom !== "undefined" && !!options_3dBloom);
-        const wantSsao = (typeof options_3dAoSsao !== "undefined" && !!options_3dAoSsao && this.ssaoInitialized && this.ssaoFboReady);
+        const aoMode = (typeof options_3dAoMode !== "undefined") ? (parseInt(options_3dAoMode, 10) || 0) : ((typeof options_3dAoSsao !== "undefined" && options_3dAoSsao) ? 2 : 0);
+        const wantSsao = (aoMode >= 2 && this.ssaoInitialized && this.ssaoFboReady);
         const weatherActive = (typeof weather3dRenderer !== "undefined" && typeof weather3dRenderer.isActiveOnCurrentMap === "function" && weather3dRenderer.isActiveOnCurrentMap());
         const vc = this.activeVisionCone;
         const mayHaveSelection = (typeof SelectedPlayer !== "undefined" && SelectedPlayer != -1) ||
@@ -1194,7 +1260,9 @@ class Renderer3d extends Initializable {
         const useSelMrt = !useDirectScreen && this.selectionFboReady && mayHaveSelection;
 
         // 1. Pass 0: Render 3D Scene directly to screen (fast path), MSAA FBO, or Scene FBO
-        gl.bindFramebuffer(gl.FRAMEBUFFER, useDirectScreen ? null : (useMsaa ? this.sceneMsaaFbo : this.sceneFbo));
+        const targetSceneFbo = useDirectScreen ? null : (useMsaa ? this.sceneMsaaFbo : this.sceneFbo);
+        this._activeSceneFbo = targetSceneFbo;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, targetSceneFbo);
         gl.viewport(0, 0, this.canvas.width, this.canvas.height);
 
         if (useSelMrt) {
@@ -1210,7 +1278,8 @@ class Renderer3d extends Initializable {
         gl.clearDepth(1.0);
         gl.enable(gl.DEPTH_TEST);
         gl.depthFunc(gl.LEQUAL);
-        gl.enable(gl.BLEND);
+        // Disable BLEND for opaque passes (Buildings, Terrain, Entities) to eliminate MSAA 4x ROP read-modify-write overhead!
+        gl.disable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
         if (useSelMrt) {
@@ -1219,15 +1288,17 @@ class Renderer3d extends Initializable {
             gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
         }
 
-        if (typeof skyboxRenderer !== "undefined" && skyboxRenderer.initialized) {
-            skyboxRenderer.draw();
-        }
-        terrainRenderer.draw();
-        if (typeof roads3dRenderer !== "undefined" && roads3dRenderer.initialized) {
-            roads3dRenderer.draw();
-        }
+        // Front-to-back opaque order: Buildings first -> Terrain -> Roads -> Entities -> Skybox (maximizes Hardware Early-Z rejection!)
         if (typeof building3dRenderer !== "undefined" && building3dRenderer.initialized) {
             building3dRenderer.draw();
+        }
+        gl.disable(gl.BLEND);
+        terrainRenderer.draw();
+        if (typeof roads3dRenderer !== "undefined" && roads3dRenderer.initialized) {
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+            roads3dRenderer.draw();
+            gl.disable(gl.BLEND);
         }
         if (typeof entities3dRenderer !== "undefined" && entities3dRenderer.initialized) {
             if (useSelMrt) {
@@ -1235,12 +1306,15 @@ class Renderer3d extends Initializable {
             }
             gl.disable(gl.BLEND);
             entities3dRenderer.draw();
-            gl.enable(gl.BLEND);
-            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
             if (useSelMrt) {
                 gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
             }
         }
+        if (typeof skyboxRenderer !== "undefined" && skyboxRenderer.initialized) {
+            skyboxRenderer.draw();
+        }
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
         if (typeof building3dRenderer !== "undefined" && building3dRenderer.initialized && typeof building3dRenderer.drawBushes === "function") {
             building3dRenderer.drawBushes();
         }
@@ -1250,7 +1324,6 @@ class Renderer3d extends Initializable {
         if (typeof lines3dRenderer !== "undefined" && lines3dRenderer.initialized) {
             lines3dRenderer.draw();
         }
-        geometry2dRenderer.draw();
 
         if (useDirectScreen) {
             // Hardware depth buffer on default framebuffer is live -> smoke & afterburners use hardware DEPTH_TEST directly!
@@ -1267,8 +1340,11 @@ class Renderer3d extends Initializable {
             const hasOutline = !!(useSelMrt && typeof entities3dRenderer !== "undefined" && entities3dRenderer.initialized && entities3dRenderer.hasSelection);
 
             // 1b. Resolve MSAA renderbuffers into sceneFbo textures before SSAO & post-processing
+            const hasSmokeParticles = !!(typeof smoke3dRenderer !== "undefined" && smoke3dRenderer.initialized && typeof smoke3dRenderer.hasActiveParticles === "function" && smoke3dRenderer.hasActiveParticles());
+            const hasAfterburners = !!(typeof entities3dRenderer !== "undefined" && entities3dRenderer._afterburnerQueue && entities3dRenderer._afterburnerQueue.length > 0);
+            const needDepthTex = !!(wantSsao || useFog || vc || weatherActive || hasSmokeParticles || wantBloom);
             if (useMsaa) {
-                this._resolveMsaaToSceneFbo(hasOutline);
+                this._resolveMsaaToSceneFbo(hasOutline, needDepthTex);
             }
 
             // 2. Pass 1: Soldier Eye Depth Pre-Pass (if vision cone active & respects LOS)
@@ -1276,7 +1352,7 @@ class Renderer3d extends Initializable {
                 this._renderSoldierEyeDepth(vc.eyeX, vc.eyeY, vc.eyeZ, vc.rotDeg, vc.range, vc.coneAngle);
             }
 
-            // 2b. Optional SSAO + Bilateral Blur Pass (uses sceneDepthTex)
+            // 2b. Optional SSAO / HBAO / GTAO + Separable Bilateral Blur Pass (uses sceneDepthTex)
             const useSsao = this._renderSsaoPass();
 
             // 3. Pass 2: Fullscreen Post-Process (SSAO + Volumetric Cone + Selection Outline)
@@ -1290,13 +1366,26 @@ class Renderer3d extends Initializable {
             const useBloom = wantBloom && this.postFboReady && this.bloomFboReady && !!this.bloomCompositeProgram;
             const useFxaa = wantFxaa && this.postFboReady && !!this.fxaaProgram;
             const usePostFbo = useBloom || useFxaa;
+            // Fuse AO directly into Bloom when no Fog/Cone/Outline/Smoke/Afterburners/Weather need postFbo!
+            const canFuseAoIntoBloom = !!(useBloom && !useFog && !vc && !hasOutline && !weatherActive && !hasAfterburners && !hasSmokeParticles);
+            const needPostPass = !!(vc || hasOutline || useFog || (useSsao && !canFuseAoIntoBloom));
 
-            gl.bindFramebuffer(gl.FRAMEBUFFER, usePostFbo ? this.postFbo : null);
-            gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-            gl.disable(gl.DEPTH_TEST);
-            gl.disable(gl.BLEND);
+            let postOutTex = this.sceneColorTex;
+            if (needPostPass || !usePostFbo) {
+                gl.bindFramebuffer(gl.FRAMEBUFFER, usePostFbo ? this.postFbo : null);
+                gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+                gl.disable(gl.DEPTH_TEST);
+                gl.disable(gl.BLEND);
 
-            this._renderFullscreenVolumetricPass(vc, hasOutline, useSsao, useFog, fogCfg, fogOrigin);
+                this._renderFullscreenVolumetricPass(vc, hasOutline, useSsao, useFog, fogCfg, fogOrigin);
+                postOutTex = this.postColorTex;
+            } else {
+                // Skip redundant 1904x1024 Post/Fog FBO pass!
+                gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
+                gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+                gl.disable(gl.DEPTH_TEST);
+                gl.disable(gl.BLEND);
+            }
 
             // 3b. Volumetric 3D Smoke Screens rendered AFTER SSAO (soft-particle depth tested against sceneDepthTex)
             if (typeof smoke3dRenderer !== "undefined" && smoke3dRenderer.initialized) {
@@ -1314,10 +1403,10 @@ class Renderer3d extends Initializable {
             }
 
             // 3e. Optional PR Selective Bloom + Atmospheric Sun Glare + Subtle Tone Mapping (PostProduction_nv3x.fx)
-            let finalColorTex = this.postColorTex;
+            let finalColorTex = postOutTex;
             if (useBloom) {
                 const bloomTargetFbo = (useFxaa && this.bloomOutFbo) ? this.bloomOutFbo : null;
-                this._renderBloomPass(bloomTargetFbo);
+                this._renderBloomPass(bloomTargetFbo, postOutTex, canFuseAoIntoBloom && useSsao);
                 if (useFxaa && this.bloomOutTex) {
                     finalColorTex = this.bloomOutTex;
                 }
@@ -1331,18 +1420,12 @@ class Renderer3d extends Initializable {
         }
 
         // Keep wind & weather shaders animating smoothly even while demo playback is paused
+        // IMPORTANT: call requestUpdate() directly (no extra nested requestAnimationFrame!) to avoid double-hop rAF halving FPS.
         const envAnimOn = ((typeof options_3dWind !== "undefined" && !!options_3dWind) || weatherActive);
-        if (envAnimOn && (typeof isPlaying === "undefined" || !isPlaying) && !this._envAnimPending) {
-            this._envAnimPending = true;
-            requestAnimationFrame(() => {
-                this._envAnimPending = false;
-                if (typeof is3DMode !== "undefined" && is3DMode && typeof requestUpdate === "function") {
-                    const wAct = (typeof weather3dRenderer !== "undefined" && typeof weather3dRenderer.isActiveOnCurrentMap === "function" && weather3dRenderer.isActiveOnCurrentMap());
-                    if ((typeof options_3dWind !== "undefined" && options_3dWind) || wAct) {
-                        requestUpdate();
-                    }
-                }
-            });
+        if (envAnimOn && (typeof is3DMode !== "undefined" && is3DMode) && (typeof isPlaying === "undefined" || !isPlaying)) {
+            if (typeof requestUpdate === "function") {
+                requestUpdate();
+            }
         }
 
         // 4. Overlays & HUD on top of final image
@@ -1356,6 +1439,7 @@ class Renderer3d extends Initializable {
             analyserTimeline.draw();
         }
 
+        this._inDrawFrame = false;
         this.activeVisionCone = null;
     };
 
@@ -1762,8 +1846,11 @@ class Renderer3d extends Initializable {
 
                 if (u_useSsao == 1) {
                     float ao = texture(u_ssaoTex, v_uv).r;
-                    outColor.rgb *= mix(1.0, ao, 0.78);
+                    // sceneColor.a == 0.0 marks trees/foliage/cutouts -> immune to screen-space AO halos & shimmer
+                    float aoMask = clamp(sceneColor.a, 0.0, 1.0);
+                    outColor.rgb *= mix(1.0, ao, 0.78 * aoMask);
                 }
+                outColor.a = 1.0;
 
                 // Authentic 1:1 Project Reality / BF2 Distance Fog (racommon.fxh -> Ra_GetFogValue)
                 if (u_useFog == 1) {
@@ -2039,9 +2126,10 @@ class Renderer3d extends Initializable {
         gl.uniform1i(this.fs_uSelectionMaskTex, 3);
 
         gl.activeTexture(gl.TEXTURE4);
-        gl.bindTexture(gl.TEXTURE_2D, (useSsao && this.ssaoBlurTex) ? this.ssaoBlurTex : (this.ssaoDummyTex || null));
+        const activeAoTex = this.ssaoFinalTex || this.ssaoBlurTex;
+        gl.bindTexture(gl.TEXTURE_2D, (useSsao && activeAoTex) ? activeAoTex : (this.ssaoDummyTex || null));
         gl.uniform1i(this.fs_uSsaoTex, 4);
-        gl.uniform1i(this.fs_uUseSsao, (useSsao && this.ssaoBlurTex) ? 1 : 0);
+        gl.uniform1i(this.fs_uUseSsao, (useSsao && activeAoTex) ? 1 : 0);
 
         if (this.fs_uUseFog !== null) {
             if (useFog && fogCfg) {
@@ -2326,7 +2414,8 @@ class Renderer3d extends Initializable {
     _renderShadowPass() {
         const gl = this.gl;
         const enabled = (typeof options_3dShadows !== "undefined" && options_3dShadows);
-        if (!gl || !enabled || !this.shadowFboReady || !this.shadowFbo) {
+        const hasCasters = !!(typeof entities3dRenderer !== "undefined" && entities3dRenderer && entities3dRenderer._shadowCasters && entities3dRenderer._shadowCasters.length > 0);
+        if (!gl || !enabled || !hasCasters || !this.shadowFboReady || !this.shadowFbo) {
             this.shadowsActiveThisFrame = false;
             return;
         }
@@ -2427,7 +2516,31 @@ class Renderer3d extends Initializable {
 
         this.ssaoQuality = (typeof options_3dSsaoQuality !== "undefined") ? Math.max(0, Math.min(3, parseInt(options_3dSsaoQuality, 10) || 1)) : 1;
 
-        // Screen-Space Ambient Occlusion (12-tap Fast/Balanced, 20-tap High, 32-tap Ultra; anti-shimmer smooth ramp + 4x4 Bayer rotation)
+        // Half-Res Linear Depth + Foliage/Sky Early-Out Pre-Pass (R16F with 3 mip levels -> eliminates L2 thrashing & skips 100% of trees/sky!)
+        const linDepthFs = `#version 300 es
+            precision highp float;
+            in vec2 v_uv;
+            out vec4 fragColor;
+            uniform sampler2D u_depthTex;
+            uniform sampler2D u_colorTex;
+            uniform float u_p22;
+            uniform float u_p32;
+            void main() {
+                float d = texture(u_depthTex, v_uv).r;
+                if (d >= 0.99985) {
+                    fragColor = vec4(-9999.0, 0.0, 0.0, 1.0);
+                    return;
+                }
+                float ndcZ = d * 2.0 - 1.0;
+                float dist = u_p32 / (ndcZ + u_p22);
+                float aoMask = texture(u_colorTex, v_uv).a;
+                // Negative sign marks trees/foliage/cutouts (sceneColor.a < 0.5) so AO exits at Tap #1!
+                fragColor = vec4(aoMask < 0.5 ? -dist : dist, 0.0, 0.0, 1.0);
+            }
+        `;
+
+        // Multi-Technique Screen-Space Ambient Occlusion (2=SSAO Hemisphere, 3=HBAO Horizon-Based, 4=GTAO Ground-Truth)
+        // Reads Half-Res R16F Linear Depth + Mipmaps (textureLod) + fastAcos + inversesqrt + 4-neighbor nearest-depth normals
         const ssaoFs = `#version 300 es
             precision highp float;
             in vec2 v_uv;
@@ -2438,120 +2551,262 @@ class Renderer3d extends Initializable {
             uniform mat4 u_proj;
             uniform vec2 u_invRes;
             uniform int u_ssaoQuality;
+            uniform int u_aoMode;
+            uniform int u_useLinDepth;
 
-            vec3 getViewPos(vec2 uv) {
-                float d = texture(u_depthTex, uv).r;
-                vec4 clip = vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
-                vec4 vp = u_invProj * clip;
-                return vp.xyz / vp.w;
+            float sampleLinDist(vec2 uv, float mip, float p22, float p32) {
+                if (u_useLinDepth == 1) {
+                    return abs(textureLod(u_depthTex, uv, mip).r);
+                }
+                float ndcZ = texture(u_depthTex, uv).r * 2.0 - 1.0;
+                return p32 / (ndcZ + p22);
+            }
+
+            vec3 viewPosFromDist(vec2 uv, float dist, float invP00, float invP11) {
+                vec2 ndc = uv * 2.0 - 1.0;
+                return vec3(ndc.x * dist * invP00, ndc.y * dist * invP11, -dist);
+            }
+
+            // Fast XeGTAO polynomial acos (max error < 0.004 rad, avoids expensive transcendental hardware acos)
+            float fastAcos(float x) {
+                float ax = abs(x);
+                float res = -0.156583 * ax + 1.5707963;
+                res *= sqrt(max(1.0 - ax, 0.0));
+                return (x >= 0.0) ? res : (3.14159265 - res);
             }
 
             void main() {
-                float centerDepth = texture(u_depthTex, v_uv).r;
-                if (centerDepth >= 0.99985) {
-                    fragColor = vec4(1.0);
-                    return;
+                float p00 = u_proj[0][0];
+                float p11 = u_proj[1][1];
+                float p22 = u_proj[2][2];
+                float p32 = u_proj[3][2];
+                float invP00 = 1.0 / p00;
+                float invP11 = 1.0 / p11;
+
+                float dist;
+                if (u_useLinDepth == 1) {
+                    float rawLin = textureLod(u_depthTex, v_uv, 0.0).r;
+                    // Early-out at Tap #1 for 100% of sky AND trees/foliage (encoded as negative linear depth)!
+                    if (rawLin <= 0.0) {
+                        fragColor = vec4(1.0);
+                        return;
+                    }
+                    dist = rawLin;
+                } else {
+                    float centerDepth = texture(u_depthTex, v_uv).r;
+                    if (centerDepth >= 0.99985) {
+                        fragColor = vec4(1.0);
+                        return;
+                    }
+                    dist = p32 / (centerDepth * 2.0 - 1.0 + p22);
                 }
 
-                vec3 viewPos = getViewPos(v_uv);
-                float dist = -viewPos.z;
-                float fadeEnd = (u_ssaoQuality >= 3) ? 350.0 : 290.0;
-                float fadeStart = (u_ssaoQuality >= 3) ? 180.0 : 140.0;
+                float fadeEnd = (u_ssaoQuality >= 3) ? 240.0 : 200.0;
+                float fadeStart = (u_ssaoQuality >= 3) ? 125.0 : 105.0;
                 float distFade = 1.0 - smoothstep(fadeStart, fadeEnd, dist);
-                if (distFade <= 0.0050974) {
+                if (distFade <= 0.005) {
                     fragColor = vec4(1.0);
                     return;
                 }
 
-                // Reconstruct crisp face normal using nearest depth neighbors to avoid halo seams
-                vec3 posR = getViewPos(v_uv + vec2(u_invRes.x, 0.0));
-                vec3 posL = getViewPos(v_uv - vec2(u_invRes.x, 0.0));
-                vec3 posU = getViewPos(v_uv + vec2(0.0, u_invRes.y));
-                vec3 posD = getViewPos(v_uv - vec2(0.0, u_invRes.y));
+                vec3 viewPos = viewPosFromDist(v_uv, dist, invP00, invP11);
+
+                // Nearest-depth 4-neighbor normal reconstruction (zero thin-object shimmer!)
+                vec2 uvR = v_uv + vec2(u_invRes.x, 0.0);
+                vec2 uvL = v_uv - vec2(u_invRes.x, 0.0);
+                vec2 uvU = v_uv + vec2(0.0, u_invRes.y);
+                vec2 uvD = v_uv - vec2(0.0, u_invRes.y);
+                vec3 posR = viewPosFromDist(uvR, sampleLinDist(uvR, 0.0, p22, p32), invP00, invP11);
+                vec3 posL = viewPosFromDist(uvL, sampleLinDist(uvL, 0.0, p22, p32), invP00, invP11);
+                vec3 posU = viewPosFromDist(uvU, sampleLinDist(uvU, 0.0, p22, p32), invP00, invP11);
+                vec3 posD = viewPosFromDist(uvD, sampleLinDist(uvD, 0.0, p22, p32), invP00, invP11);
 
                 vec3 dpdx = (abs(posR.z - viewPos.z) < abs(viewPos.z - posL.z)) ? (posR - viewPos) : (viewPos - posL);
                 vec3 dpdy = (abs(posU.z - viewPos.z) < abs(viewPos.z - posD.z)) ? (posU - viewPos) : (viewPos - posD);
                 vec3 normal = normalize(cross(dpdx, dpdy));
 
-                // Stable 4x4 Bayer tiled rotation: every 4x4 neighborhood contains all 16 evenly spaced angles,
-                // so the bilateral blur cancels rotation variance and eliminates camera-movement shimmer!
                 ivec2 bp = ivec2(gl_FragCoord.xy) & 3;
                 int bxm = bp.x ^ bp.y;
                 int bIdx = ((bp.y & 1) << 3) | ((bxm & 1) << 2) | (bp.y & 2) | ((bxm & 2) >> 1);
-                float ang = (float(bIdx) + 0.5) * (6.2831853 / 16.0);
-                vec3 randVec = vec3(cos(ang), sin(ang), 0.0);
-                vec3 tangent = normalize(randVec - normal * dot(randVec, normal));
-                vec3 bitangent = cross(normal, tangent);
-                mat3 TBN = mat3(tangent, bitangent, normal);
+                float baseAng = (float(bIdx) + 0.5) * (6.2831853 / 16.0);
+                float stepJitter = fract(float(bIdx) * 0.375 + 0.125);
 
-                // Tighter contact radius in Balanced/High/Ultra to eliminate soft diffused halos
-                float baseRad = (u_ssaoQuality == 0) ? 0.72 : (u_ssaoQuality == 1 ? 0.48 : (u_ssaoQuality == 2 ? 0.44 : 0.56));
-                float radSlope = (u_ssaoQuality == 0) ? 0.011 : ((u_ssaoQuality >= 3) ? 0.0095 : 0.0085);
-                float maxRad = (u_ssaoQuality >= 3) ? 2.65 : 2.2;
+                float baseRad = (u_ssaoQuality == 0) ? 0.65 : (u_ssaoQuality == 1 ? 0.52 : (u_ssaoQuality == 2 ? 0.48 : 0.54));
+                float radSlope = (u_ssaoQuality >= 3) ? 0.0095 : 0.0085;
+                float maxRad = (u_ssaoQuality >= 3) ? 2.5 : 2.1;
                 float radius = clamp(baseRad + dist * radSlope, baseRad, maxRad);
-                float bias = 0.028 + dist * 0.00065;
 
-                // 32 well-distributed golden-spiral hemisphere offsets (12 Fast/Bal, 20 High, 32 Ultra)
-                const vec3 KERNEL[32] = vec3[32](
-                    vec3( 0.11747,  0.07692, 0.14474),
-                    vec3(-0.16000,  0.12000, 0.18000),
-                    vec3( 0.08000, -0.20000, 0.17000),
-                    vec3(-0.15000, -0.18000, 0.28000),
-                    vec3( 0.30591,  0.10775, 0.22408),
-                    vec3(-0.28000,  0.24000, 0.34000),
-                    vec3( 0.19000,  0.38000, 0.26000),
-                    vec3(-0.40000, -0.12000, 0.30000),
-                    vec3( 0.48000, -0.28000, 0.42000),
-                    vec3(-0.11851,  0.54663, 0.38775),
-                    vec3( 0.36000,  0.46000, 0.50000),
-                    vec3(-0.48000, -0.40000, 0.46000),
-                    vec3( 0.04000,  0.25000, 0.12000),
-                    vec3(-0.24000, -0.04000, 0.16000),
-                    vec3( 0.26000, -0.14000, 0.24000),
-                    vec3(-0.08000,  0.32000, 0.29000),
-                    vec3( 0.52131,  0.18471, 0.36935),
-                    vec3(-0.44000,  0.36000, 0.44000),
-                    vec3( 0.16000, -0.52000, 0.48000),
-                    vec3(-0.28000, -0.50000, 0.54000),
-                    vec3( 0.09500,  0.09500, 0.08500),
-                    vec3(-0.11000,  0.03000, 0.10500),
-                    vec3( 0.03000, -0.12500, 0.11500),
-                    vec3(-0.07000, -0.14000, 0.15000),
-                    vec3( 0.21347,  0.22000, 0.19000),
-                    vec3(-0.23419,  0.19000, 0.21000),
-                    vec3( 0.34187, -0.06000, 0.27000),
-                    vec3(-0.33000, -0.25000, 0.31000),
-                    vec3( 0.14000,  0.49000, 0.35000),
-                    vec3(-0.56000,  0.10000, 0.40000),
-                    vec3( 0.46000,  0.34000, 0.45000),
-                    vec3(-0.18293, -0.60000, 0.52000)
-                );
+                float ao = 1.0;
 
-                int sampleCount = (u_ssaoQuality >= 3) ? 32 : ((u_ssaoQuality == 2) ? 20 : 12);
-                float occlusion = 0.0;
-                for (int i = 0; i < 32; i++) {
-                    if (i >= sampleCount) break;
-                    vec3 samplePos = viewPos + (TBN * KERNEL[i]) * radius;
-                    vec4 offset = u_proj * vec4(samplePos, 1.0);
-                    vec2 sUv = (offset.xy / offset.w) * 0.5 + 0.5;
-                    if (sUv.x < 0.0 || sUv.x > 1.0 || sUv.y < 0.0 || sUv.y > 1.0) continue;
+                if (u_aoMode == 3) {
+                    // --- HBAO (Horizon-Based Ambient Occlusion) ---
+                    int numDirs = (u_ssaoQuality == 0) ? 4 : ((u_ssaoQuality == 1) ? 4 : ((u_ssaoQuality == 2) ? 6 : 8));
+                    int numSteps = (u_ssaoQuality == 0) ? 3 : 4;
+                    float screenRad = clamp((radius * p11) / max(dist, 0.5) * 0.5, u_invRes.y * 3.0, 0.085);
+                    float aspect = p11 * invP00;
+                    float angStep = 6.2831853 / float(numDirs);
+                    float invR2 = 1.0 / (radius * radius);
+                    float maxVLen2 = radius * radius * 2.2;
+                    float sumOcc = 0.0;
 
-                    float sampleZ = getViewPos(sUv).z;
-                    float dz = abs(viewPos.z - sampleZ);
-                    float rangeCheck = smoothstep(0.0, 1.0, radius / max(dz, 0.001));
-                    // Smooth ramp instead of hard binary step eliminates flickering when moving the camera!
-                    float occStep = smoothstep(bias * 0.45, bias * 2.4, sampleZ - samplePos.z);
-                    occlusion += occStep * rangeCheck;
+                    for (int d = 0; d < 8; d++) {
+                        if (d >= numDirs) break;
+                        float a = baseAng + float(d) * angStep;
+                        vec2 dir = vec2(cos(a) * aspect, sin(a));
+                        float maxSinH = 0.15;
+                        for (int s = 1; s <= 4; s++) {
+                            if (s > numSteps) break;
+                            float frac = (float(s) - 0.5 + stepJitter * 0.5) / float(numSteps);
+                            float rUv = screenRad * frac;
+                            vec2 suv = v_uv + dir * rUv;
+                            if (suv.x < 0.001 || suv.x > 0.999 || suv.y < 0.001 || suv.y > 0.999) break;
+                            float mip = (u_useLinDepth == 1) ? clamp(floor(log2(max(rUv / u_invRes.y, 1.0))) - 1.5, 0.0, 2.0) : 0.0;
+                            vec3 sPos = viewPosFromDist(suv, sampleLinDist(suv, mip, p22, p32), invP00, invP11);
+                            vec3 v = sPos - viewPos;
+                            float vLen2 = dot(v, v);
+                            if (vLen2 < 1e-5 || vLen2 > maxVLen2) continue;
+                            float invLen = inversesqrt(vLen2);
+                            float sinH = dot(v, normal) * invLen;
+                            float falloff = clamp(1.0 - vLen2 * invR2, 0.0, 1.0);
+                            float contrib = max(0.0, sinH - maxSinH) * falloff;
+                            if (sinH > maxSinH) {
+                                sumOcc += contrib;
+                                maxSinH = sinH;
+                            }
+                        }
+                    }
+                    ao = 1.0 - clamp((sumOcc / float(numDirs)) * 1.45, 0.0, 0.92) * distFade;
+                    ao = pow(clamp(ao, 0.0, 1.0), 1.35);
+                } else if (u_aoMode == 4) {
+                    // --- GTAO (Ground-Truth Ambient Occlusion with mipmapped depth + inversesqrt + fastAcos) ---
+                    int numSlices = (u_ssaoQuality == 0) ? 2 : ((u_ssaoQuality == 1) ? 3 : ((u_ssaoQuality == 2) ? 3 : 4));
+                    int numSteps = (u_ssaoQuality <= 1) ? 3 : 4;
+                    float screenRad = clamp((radius * p11) / max(dist, 0.5) * 0.5, u_invRes.y * 3.0, 0.085);
+                    float aspect = p11 * invP00;
+                    float sliceStep = 3.14159265 / float(numSlices);
+                    vec3 viewVec = normalize(-viewPos);
+                    float rLo = radius * 0.55;
+                    float rHi = radius * 1.35;
+                    float visSum = 0.0;
+
+                    for (int sl = 0; sl < 4; sl++) {
+                        if (sl >= numSlices) break;
+                        float a = baseAng * 0.5 + float(sl) * sliceStep;
+                        float ca = cos(a), sa = sin(a);
+                        vec2 dir = vec2(ca * aspect, sa);
+                        vec3 sliceDir = vec3(ca, sa, 0.0);
+                        vec3 orthoDir = sliceDir - viewVec * dot(sliceDir, viewVec);
+                        vec3 axisVec = normalize(cross(orthoDir, viewVec));
+                        vec3 projNorm = normal - axisVec * dot(normal, axisVec);
+                        float projNormLen = max(length(projNorm), 1e-4);
+                        float cosN = clamp(dot(projNorm / projNormLen, viewVec), -1.0, 1.0);
+                        float sgn = (dot(projNorm, orthoDir) >= 0.0) ? 1.0 : -1.0;
+                        float nAngle = sgn * fastAcos(cosN);
+
+                        float h1 = -1.0;
+                        float h2 = -1.0;
+                        for (int s = 1; s <= 4; s++) {
+                            if (s > numSteps) break;
+                            float frac = (float(s) - 0.5 + stepJitter * 0.5) / float(numSteps);
+                            float rUv = screenRad * frac;
+                            float mip = (u_useLinDepth == 1) ? clamp(floor(log2(max(rUv / u_invRes.y, 1.0))) - 1.5, 0.0, 2.0) : 0.0;
+                            vec2 off = dir * rUv;
+
+                            vec2 uv1 = v_uv + off;
+                            if (uv1.x > 0.001 && uv1.x < 0.999 && uv1.y > 0.001 && uv1.y < 0.999) {
+                                vec3 v1 = viewPosFromDist(uv1, sampleLinDist(uv1, mip, p22, p32), invP00, invP11) - viewPos;
+                                float d1Sq = dot(v1, v1);
+                                if (d1Sq > 0.0009) {
+                                    float invD1 = inversesqrt(d1Sq);
+                                    float d1 = d1Sq * invD1;
+                                    float w1 = 1.0 - smoothstep(rLo, rHi, d1);
+                                    if (w1 > 0.01) {
+                                        h1 = max(h1, mix(-1.0, dot(v1, viewVec) * invD1, w1));
+                                    }
+                                }
+                            }
+
+                            vec2 uv2 = v_uv - off;
+                            if (uv2.x > 0.001 && uv2.x < 0.999 && uv2.y > 0.001 && uv2.y < 0.999) {
+                                vec3 v2 = viewPosFromDist(uv2, sampleLinDist(uv2, mip, p22, p32), invP00, invP11) - viewPos;
+                                float d2Sq = dot(v2, v2);
+                                if (d2Sq > 0.0009) {
+                                    float invD2 = inversesqrt(d2Sq);
+                                    float d2 = d2Sq * invD2;
+                                    float w2 = 1.0 - smoothstep(rLo, rHi, d2);
+                                    if (w2 > 0.01) {
+                                        h2 = max(h2, mix(-1.0, dot(v2, viewVec) * invD2, w2));
+                                    }
+                                }
+                            }
+                        }
+
+                        float a1 = nAngle + max(-fastAcos(clamp(h2, -1.0, 1.0)) - nAngle, -1.5707963);
+                        float a2 = nAngle + min( fastAcos(clamp(h1, -1.0, 1.0)) - nAngle,  1.5707963);
+                        float sinN = sin(nAngle);
+                        float arc1 = -cos(2.0 * a1 - nAngle) + cosN + 2.0 * a1 * sinN;
+                        float arc2 = -cos(2.0 * a2 - nAngle) + cosN + 2.0 * a2 * sinN;
+                        visSum += projNormLen * 0.25 * (arc1 + arc2);
+                    }
+                    float gtaoVis = clamp(visSum / float(numSlices), 0.0, 1.0);
+                    ao = mix(1.0, pow(gtaoVis, 1.25), distFade);
+                } else {
+                    // --- SSAO (Classic Hemisphere with golden-spiral kernel) ---
+                    vec3 randVec = vec3(cos(baseAng), sin(baseAng), 0.0);
+                    vec3 tangent = normalize(randVec - normal * dot(randVec, normal));
+                    vec3 bitangent = cross(normal, tangent);
+                    mat3 TBN = mat3(tangent, bitangent, normal);
+                    float bias = 0.028 + dist * 0.00065;
+
+                    const vec3 KERNEL[20] = vec3[20](
+                        vec3( 0.11747,  0.07692, 0.14474),
+                        vec3(-0.16000,  0.12000, 0.18000),
+                        vec3( 0.08000, -0.20000, 0.17000),
+                        vec3(-0.15000, -0.18000, 0.28000),
+                        vec3( 0.30591,  0.10775, 0.22408),
+                        vec3(-0.28000,  0.24000, 0.34000),
+                        vec3( 0.19000,  0.38000, 0.26000),
+                        vec3(-0.40000, -0.12000, 0.30000),
+                        vec3( 0.48000, -0.28000, 0.42000),
+                        vec3(-0.11851,  0.54663, 0.38775),
+                        vec3( 0.36000,  0.46000, 0.50000),
+                        vec3(-0.48000, -0.40000, 0.46000),
+                        vec3( 0.04000,  0.25000, 0.12000),
+                        vec3(-0.24000, -0.04000, 0.16000),
+                        vec3( 0.26000, -0.14000, 0.24000),
+                        vec3(-0.08000,  0.32000, 0.29000),
+                        vec3( 0.52131,  0.18471, 0.36935),
+                        vec3(-0.44000,  0.36000, 0.44000),
+                        vec3( 0.16000, -0.52000, 0.48000),
+                        vec3(-0.28000, -0.50000, 0.54000)
+                    );
+
+                    int sampleCount = (u_ssaoQuality == 0) ? 8 : ((u_ssaoQuality == 1) ? 12 : ((u_ssaoQuality == 2) ? 16 : 20));
+                    float occlusion = 0.0;
+                    for (int i = 0; i < 20; i++) {
+                        if (i >= sampleCount) break;
+                        vec3 samplePos = viewPos + (TBN * KERNEL[i]) * radius;
+                        vec4 offset = u_proj * vec4(samplePos, 1.0);
+                        vec2 sUv = (offset.xy / offset.w) * 0.5 + 0.5;
+                        if (sUv.x < 0.0 || sUv.x > 1.0 || sUv.y < 0.0 || sUv.y > 1.0) continue;
+
+                        float sMip = (u_useLinDepth == 1) ? clamp(floor(log2(max(length((sUv - v_uv) / u_invRes), 1.0))) - 1.5, 0.0, 2.0) : 0.0;
+                        float sampleZ = -sampleLinDist(sUv, sMip, p22, p32);
+                        float dz = abs(viewPos.z - sampleZ);
+                        float rangeCheck = smoothstep(0.0, 1.0, radius / max(dz, 0.001));
+                        float occStep = smoothstep(bias * 0.45, bias * 2.4, sampleZ - samplePos.z);
+                        occlusion += occStep * rangeCheck;
+                    }
+                    ao = 1.0 - (occlusion / float(sampleCount)) * distFade;
+                    float aoPow = (u_ssaoQuality == 0) ? 1.35 : ((u_ssaoQuality >= 3) ? 1.58 : 1.48);
+                    ao = pow(clamp(ao, 0.0, 1.0), aoPow);
                 }
 
-                float ao = 1.0 - (occlusion / float(sampleCount)) * distFade;
-                float aoPow = (u_ssaoQuality == 0) ? 1.35 : ((u_ssaoQuality >= 3) ? 1.62 : 1.48);
-                ao = pow(clamp(ao, 0.0, 1.0), aoPow);
                 fragColor = vec4(ao, ao, ao, 1.0);
             }
         `;
 
-        // Depth-Aware Bilateral Blur (3x3 for Fast/Bal/High, 5x5 for Ultra -> zero camera shimmer!)
+        // Separable 1D Depth-Aware Bilateral Blur (5-tap H + 5-tap V = 10 half-res taps instead of 18-50 full-res taps!)
         const blurFs = `#version 300 es
             precision highp float;
             in vec2 v_uv;
@@ -2559,35 +2814,38 @@ class Renderer3d extends Initializable {
 
             uniform sampler2D u_ssaoRawTex;
             uniform sampler2D u_depthTex;
-            uniform vec2 u_texelSize;
-            uniform float u_camNear;
-            uniform float u_camFar;
+            uniform vec2 u_blurDir;
+            uniform float u_p22;
+            uniform float u_p32;
             uniform float u_depthSharpness;
-            uniform int u_blurRadius;
+            uniform int u_useLinDepth;
 
-            float linDepth(vec2 uv) {
+            float getD(vec2 uv) {
+                if (u_useLinDepth == 1) return abs(textureLod(u_depthTex, uv, 0.0).r);
                 float z = texture(u_depthTex, uv).r * 2.0 - 1.0;
-                return (2.0 * u_camNear * u_camFar) / (u_camFar + u_camNear - z * (u_camFar - u_camNear));
+                return u_p32 / (z + u_p22);
             }
 
             void main() {
-                float centerD = linDepth(v_uv);
-                float sum = 0.0;
-                float wSum = 0.0;
-                int rad = (u_blurRadius >= 2) ? 2 : 1;
-                for (int x = -2; x <= 2; x++) {
-                    if (abs(x) > rad) continue;
-                    for (int y = -2; y <= 2; y++) {
-                        if (abs(y) > rad) continue;
-                        vec2 uv = v_uv + vec2(float(x), float(y)) * u_texelSize;
-                        float s = texture(u_ssaoRawTex, uv).r;
-                        float d = linDepth(uv);
-                        float d2 = float(x * x + y * y);
-                        float spatial = exp(-d2 * ((rad >= 2) ? 0.28147 : 0.42));
-                        float dw = spatial * exp(-abs(centerD - d) * u_depthSharpness);
-                        sum += s * dw;
-                        wSum += dw;
-                    }
+                float centerD = getD(v_uv);
+                float sum = texture(u_ssaoRawTex, v_uv).r * 0.30;
+                float wSum = 0.30;
+                const float W[2] = float[2](0.23, 0.12);
+                for (int i = 1; i <= 2; i++) {
+                    vec2 off = u_blurDir * float(i);
+                    float sp = W[i - 1];
+
+                    vec2 uv1 = v_uv + off;
+                    float d1 = getD(uv1);
+                    float w1 = sp * exp(-abs(centerD - d1) * u_depthSharpness);
+                    sum += texture(u_ssaoRawTex, uv1).r * w1;
+                    wSum += w1;
+
+                    vec2 uv2 = v_uv - off;
+                    float d2 = getD(uv2);
+                    float w2 = sp * exp(-abs(centerD - d2) * u_depthSharpness);
+                    sum += texture(u_ssaoRawTex, uv2).r * w2;
+                    wSum += w2;
                 }
                 float res = (wSum > 0.0001) ? (sum / wSum) : 1.0;
                 fragColor = vec4(res, res, res, 1.0);
@@ -2595,6 +2853,16 @@ class Renderer3d extends Initializable {
         `;
 
         const vsObj = this.loadShader(gl.VERTEX_SHADER, vs);
+
+        this.aoLinDepthProgram = gl.createProgram();
+        gl.attachShader(this.aoLinDepthProgram, vsObj);
+        gl.attachShader(this.aoLinDepthProgram, this.loadShader(gl.FRAGMENT_SHADER, linDepthFs));
+        gl.linkProgram(this.aoLinDepthProgram);
+        this.aoLin_aPos = gl.getAttribLocation(this.aoLinDepthProgram, "a_position");
+        this.aoLin_uDepthTex = gl.getUniformLocation(this.aoLinDepthProgram, "u_depthTex");
+        this.aoLin_uColorTex = gl.getUniformLocation(this.aoLinDepthProgram, "u_colorTex");
+        this.aoLin_uP22 = gl.getUniformLocation(this.aoLinDepthProgram, "u_p22");
+        this.aoLin_uP32 = gl.getUniformLocation(this.aoLinDepthProgram, "u_p32");
 
         this.ssaoProgram = gl.createProgram();
         gl.attachShader(this.ssaoProgram, vsObj);
@@ -2606,24 +2874,30 @@ class Renderer3d extends Initializable {
         this.ssao_uProj = gl.getUniformLocation(this.ssaoProgram, "u_proj");
         this.ssao_uInvRes = gl.getUniformLocation(this.ssaoProgram, "u_invRes");
         this.ssao_uQuality = gl.getUniformLocation(this.ssaoProgram, "u_ssaoQuality");
+        this.ssao_uAoMode = gl.getUniformLocation(this.ssaoProgram, "u_aoMode");
+        this.ssao_uUseLinDepth = gl.getUniformLocation(this.ssaoProgram, "u_useLinDepth");
 
         this.ssaoBlurProgram = gl.createProgram();
-        gl.attachShader(this.ssaoBlurProgram, this.loadShader(gl.VERTEX_SHADER, vs));
+        gl.attachShader(this.ssaoBlurProgram, vsObj);
         gl.attachShader(this.ssaoBlurProgram, this.loadShader(gl.FRAGMENT_SHADER, blurFs));
         gl.linkProgram(this.ssaoBlurProgram);
         this.ssaoBlur_aPos = gl.getAttribLocation(this.ssaoBlurProgram, "a_position");
         this.ssaoBlur_uRawTex = gl.getUniformLocation(this.ssaoBlurProgram, "u_ssaoRawTex");
         this.ssaoBlur_uDepthTex = gl.getUniformLocation(this.ssaoBlurProgram, "u_depthTex");
-        this.ssaoBlur_uTexelSize = gl.getUniformLocation(this.ssaoBlurProgram, "u_texelSize");
-        this.ssaoBlur_uCamNear = gl.getUniformLocation(this.ssaoBlurProgram, "u_camNear");
-        this.ssaoBlur_uCamFar = gl.getUniformLocation(this.ssaoBlurProgram, "u_camFar");
+        this.ssaoBlur_uBlurDir = gl.getUniformLocation(this.ssaoBlurProgram, "u_blurDir");
+        this.ssaoBlur_uP22 = gl.getUniformLocation(this.ssaoBlurProgram, "u_p22");
+        this.ssaoBlur_uP32 = gl.getUniformLocation(this.ssaoBlurProgram, "u_p32");
         this.ssaoBlur_uDepthSharpness = gl.getUniformLocation(this.ssaoBlurProgram, "u_depthSharpness");
-        this.ssaoBlur_uBlurRadius = gl.getUniformLocation(this.ssaoBlurProgram, "u_blurRadius");
+        this.ssaoBlur_uUseLinDepth = gl.getUniformLocation(this.ssaoBlurProgram, "u_useLinDepth");
 
+        this.aoLinDepthFbo = gl.createFramebuffer();
+        this.aoLinDepthTex = gl.createTexture();
+        this.aoLinDepthReady = false;
         this.ssaoRawFbo = gl.createFramebuffer();
         this.ssaoRawTex = gl.createTexture();
         this.ssaoBlurFbo = gl.createFramebuffer();
         this.ssaoBlurTex = gl.createTexture();
+        this.ssaoFinalTex = this.ssaoRawTex;
         this.ssaoInitialized = true;
 
         this._resizeSsaoFbo(this.sceneFboWidth || 1280, this.sceneFboHeight || 720);
@@ -2641,11 +2915,29 @@ class Renderer3d extends Initializable {
         if (!gl || !this.ssaoInitialized) return;
         const qual = (typeof options_3dSsaoQuality !== "undefined") ? Math.max(0, Math.min(3, parseInt(options_3dSsaoQuality, 10) || 0)) : (this.ssaoQuality || 1);
         this.ssaoQuality = qual;
-        const div = (qual === 0) ? 2 : 1;
+        // Half-res SSAO with depth-aware bilateral blur: ~4x less GPU bandwidth with virtually identical soft AO
+        const div = 2;
         const sw = Math.max(1, Math.floor(w / div));
         const sh = Math.max(1, Math.floor(h / div));
         this.ssaoWidth = sw;
         this.ssaoHeight = sh;
+
+        // Half-Res Linear Depth R16F with 3 mip levels (for textureLod + foliage early-out)
+        this.aoLinDepthReady = false;
+        if (this.extExtColorBufferFloat && this.aoLinDepthFbo && this.aoLinDepthTex) {
+            gl.bindTexture(gl.TEXTURE_2D, this.aoLinDepthTex);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, sw, sh, 0, gl.RED, gl.HALF_FLOAT, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 2);
+            gl.generateMipmap(gl.TEXTURE_2D);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.aoLinDepthFbo);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.aoLinDepthTex, 0);
+            this.aoLinDepthReady = (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE);
+        }
 
         gl.bindTexture(gl.TEXTURE_2D, this.ssaoRawTex);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, sw, sh, 0, gl.RED, gl.UNSIGNED_BYTE, null);
@@ -2672,57 +2964,97 @@ class Renderer3d extends Initializable {
 
     _renderSsaoPass() {
         const gl = this.gl;
-        const enabled = (typeof options_3dAoSsao !== "undefined" && options_3dAoSsao);
-        if (!gl || !enabled || !this.ssaoInitialized || !this.ssaoFboReady || !this.sceneDepthTex) {
+        const aoMode = (typeof options_3dAoMode !== "undefined") ? (parseInt(options_3dAoMode, 10) || 0) : ((typeof options_3dAoSsao !== "undefined" && options_3dAoSsao) ? 2 : 0);
+        if (!gl || aoMode < 2 || !this.ssaoInitialized || !this.ssaoFboReady || !this.sceneDepthTex) {
             return false;
         }
 
         const proj = this.getCurrentProjectionMatrix();
-        const invProj = mat4.invert(mat4.create(), proj);
+        if (!this._scratchInvProj) this._scratchInvProj = mat4.create();
+        mat4.invert(this._scratchInvProj, proj);
+        const p22 = proj[10];
+        const p32 = proj[14];
 
         gl.disable(gl.DEPTH_TEST);
         gl.disable(gl.BLEND);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.fsQuadVbo);
 
-        // Pass 1: Raw SSAO (half-res for Fast, full-res for Balanced/High)
+        // Pass 0: Half-Res R16F Linear Depth + Foliage/Sky negative-sign mask + 3-level mipmap
+        const useLinDepth = !!(this.aoLinDepthReady && this.aoLinDepthProgram && this.sceneColorTex);
+        if (useLinDepth) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.aoLinDepthFbo);
+            gl.viewport(0, 0, this.ssaoWidth, this.ssaoHeight);
+            gl.useProgram(this.aoLinDepthProgram);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this.sceneDepthTex);
+            gl.uniform1i(this.aoLin_uDepthTex, 0);
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, this.sceneColorTex);
+            gl.uniform1i(this.aoLin_uColorTex, 1);
+            gl.uniform1f(this.aoLin_uP22, p22);
+            gl.uniform1f(this.aoLin_uP32, p32);
+            gl.enableVertexAttribArray(this.aoLin_aPos);
+            gl.vertexAttribPointer(this.aoLin_aPos, 2, gl.FLOAT, false, 0, 0);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            gl.disableVertexAttribArray(this.aoLin_aPos);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this.aoLinDepthTex);
+            gl.generateMipmap(gl.TEXTURE_2D);
+        }
+
+        const aoDepthTex = useLinDepth ? this.aoLinDepthTex : this.sceneDepthTex;
+
+        // Pass 1: Raw AO (SSAO / HBAO / GTAO) reading half-res mipmapped linear depth
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.ssaoRawFbo);
         gl.viewport(0, 0, this.ssaoWidth, this.ssaoHeight);
         gl.useProgram(this.ssaoProgram);
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.sceneDepthTex);
+        gl.bindTexture(gl.TEXTURE_2D, aoDepthTex);
         gl.uniform1i(this.ssao_uDepthTex, 0);
-        gl.uniformMatrix4fv(this.ssao_uInvProj, false, invProj);
+        gl.uniformMatrix4fv(this.ssao_uInvProj, false, this._scratchInvProj);
         gl.uniformMatrix4fv(this.ssao_uProj, false, proj);
         gl.uniform2f(this.ssao_uInvRes, 1.0 / this.ssaoWidth, 1.0 / this.ssaoHeight);
         if (this.ssao_uQuality !== null) gl.uniform1i(this.ssao_uQuality, this.ssaoQuality || 0);
+        if (this.ssao_uAoMode !== null) gl.uniform1i(this.ssao_uAoMode, aoMode);
+        if (this.ssao_uUseLinDepth !== null) gl.uniform1i(this.ssao_uUseLinDepth, useLinDepth ? 1 : 0);
         gl.enableVertexAttribArray(this.ssao_aPos);
         gl.vertexAttribPointer(this.ssao_aPos, 2, gl.FLOAT, false, 0, 0);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         gl.disableVertexAttribArray(this.ssao_aPos);
 
-        // Pass 2: Bilateral depth-aware blur
+        // Pass 2A + 2B: Separable 1D Depth-Aware Bilateral Blur (H: raw -> blur, V: blur -> raw)
+        const sharp = (this.ssaoQuality === 0) ? 0.95 : ((this.ssaoQuality >= 3) ? 2.6 : 2.2);
+        gl.useProgram(this.ssaoBlurProgram);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, aoDepthTex);
+        gl.uniform1i(this.ssaoBlur_uDepthTex, 1);
+        gl.uniform1f(this.ssaoBlur_uP22, p22);
+        gl.uniform1f(this.ssaoBlur_uP32, p32);
+        if (this.ssaoBlur_uDepthSharpness !== null) gl.uniform1f(this.ssaoBlur_uDepthSharpness, sharp);
+        if (this.ssaoBlur_uUseLinDepth !== null) gl.uniform1i(this.ssaoBlur_uUseLinDepth, useLinDepth ? 1 : 0);
+        gl.enableVertexAttribArray(this.ssaoBlur_aPos);
+        gl.vertexAttribPointer(this.ssaoBlur_aPos, 2, gl.FLOAT, false, 0, 0);
+
+        // Horizontal pass (ssaoRawTex -> ssaoBlurFbo)
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.ssaoBlurFbo);
         gl.viewport(0, 0, this.ssaoWidth, this.ssaoHeight);
-        gl.useProgram(this.ssaoBlurProgram);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.ssaoRawTex);
         gl.uniform1i(this.ssaoBlur_uRawTex, 0);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, this.sceneDepthTex);
-        gl.uniform1i(this.ssaoBlur_uDepthTex, 1);
-        gl.uniform2f(this.ssaoBlur_uTexelSize, 1.0 / this.ssaoWidth, 1.0 / this.ssaoHeight);
-        gl.uniform1f(this.ssaoBlur_uCamNear, this.getCamNear());
-        gl.uniform1f(this.ssaoBlur_uCamFar, this.getCamFar());
-        if (this.ssaoBlur_uDepthSharpness !== null) {
-            gl.uniform1f(this.ssaoBlur_uDepthSharpness, (this.ssaoQuality === 0) ? 0.95 : ((this.ssaoQuality >= 3) ? 3.2 : 2.6));
-        }
-        if (this.ssaoBlur_uBlurRadius !== null) {
-            gl.uniform1i(this.ssaoBlur_uBlurRadius, (this.ssaoQuality >= 3) ? 2 : 1);
-        }
-        gl.enableVertexAttribArray(this.ssaoBlur_aPos);
-        gl.vertexAttribPointer(this.ssaoBlur_aPos, 2, gl.FLOAT, false, 0, 0);
+        gl.uniform2f(this.ssaoBlur_uBlurDir, 1.0 / this.ssaoWidth, 0.0);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        // Vertical pass (ssaoBlurTex -> ssaoRawFbo)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.ssaoRawFbo);
+        gl.viewport(0, 0, this.ssaoWidth, this.ssaoHeight);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.ssaoBlurTex);
+        gl.uniform1i(this.ssaoBlur_uRawTex, 0);
+        gl.uniform2f(this.ssaoBlur_uBlurDir, 0.0, 1.0 / this.ssaoHeight);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
         gl.disableVertexAttribArray(this.ssaoBlur_aPos);
+        this.ssaoFinalTex = this.ssaoRawTex;
 
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, null);
@@ -2793,7 +3125,7 @@ class Renderer3d extends Initializable {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
 
-    _resolveMsaaToSceneFbo(hasOutline) {
+    _resolveMsaaToSceneFbo(hasOutline, needDepth = true) {
         const gl = this.gl;
         if (!gl || !this.msaaReady || !this.sceneMsaaFbo || !this.sceneFbo) return;
         const W = this.msaaWidth;
@@ -2807,8 +3139,10 @@ class Renderer3d extends Initializable {
         gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
         gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST);
 
-        // 2. Resolve Depth Buffer (WebGL2 requires NEAREST for depth)
-        gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+        // 2. Resolve Depth Buffer ONLY when SSAO/Fog/Bloom/Smoke/Cone need sceneDepthTex
+        if (needDepth) {
+            gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+        }
 
         // 3. Resolve Selection Mask MRT Attachment 1 (only when a selection outline is active)
         if (hasOutline && this.selectionFboReady && this.msaaMaskRb) {
@@ -3035,11 +3369,11 @@ class Renderer3d extends Initializable {
             uniform vec2 u_texelSize;
 
             void main() {
-                // 4-tap box downsample to prevent firefly flicker
-                vec3 c = texture(u_colorTex, v_uv + vec2(-0.5, -0.5) * u_texelSize).rgb
-                       + texture(u_colorTex, v_uv + vec2( 0.5, -0.5) * u_texelSize).rgb
-                       + texture(u_colorTex, v_uv + vec2(-0.5,  0.5) * u_texelSize).rgb
-                       + texture(u_colorTex, v_uv + vec2( 0.5,  0.5) * u_texelSize).rgb;
+                // 4-tap box downsample (±1.0 texel covers full 4x4 block cleanly without aliasing)
+                vec3 c = texture(u_colorTex, v_uv + vec2(-1.0, -1.0) * u_texelSize).rgb
+                       + texture(u_colorTex, v_uv + vec2( 1.0, -1.0) * u_texelSize).rgb
+                       + texture(u_colorTex, v_uv + vec2(-1.0,  1.0) * u_texelSize).rgb
+                       + texture(u_colorTex, v_uv + vec2( 1.0,  1.0) * u_texelSize).rgb;
                 c *= 0.25;
                 // PR PostProduction_nv3x.fx exact cutoff = 0.80
                 float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -3078,6 +3412,8 @@ class Renderer3d extends Initializable {
             uniform sampler2D u_sceneTex;
             uniform sampler2D u_bloomTex;
             uniform sampler2D u_depthTex;
+            uniform sampler2D u_ssaoTex;
+            uniform int u_applySsao;
             uniform vec2 u_sunScreenPos;
             uniform float u_sunVisible;
             uniform float u_aspect;
@@ -3089,7 +3425,13 @@ class Renderer3d extends Initializable {
             }
 
             void main() {
-                vec3 base = texture(u_sceneTex, v_uv).rgb;
+                vec4 sceneSample = texture(u_sceneTex, v_uv);
+                vec3 base = sceneSample.rgb;
+                if (u_applySsao == 1) {
+                    float ao = texture(u_ssaoTex, v_uv).r;
+                    float aoMask = clamp(sceneSample.a, 0.0, 1.0);
+                    base *= mix(1.0, ao, 0.78 * aoMask);
+                }
                 vec3 bloom = texture(u_bloomTex, v_uv).rgb;
 
                 // Exact PR PostProduction_nv3x.fx Glow blend: SrcBlend = SRCCOLOR, DestBlend = ONE
@@ -3146,6 +3488,8 @@ class Renderer3d extends Initializable {
             this.bc_uSceneTex = gl.getUniformLocation(this.bloomCompositeProgram, "u_sceneTex");
             this.bc_uBloomTex = gl.getUniformLocation(this.bloomCompositeProgram, "u_bloomTex");
             this.bc_uDepthTex = gl.getUniformLocation(this.bloomCompositeProgram, "u_depthTex");
+            this.bc_uSsaoTex = gl.getUniformLocation(this.bloomCompositeProgram, "u_ssaoTex");
+            this.bc_uApplySsao = gl.getUniformLocation(this.bloomCompositeProgram, "u_applySsao");
             this.bc_uSunScreenPos = gl.getUniformLocation(this.bloomCompositeProgram, "u_sunScreenPos");
             this.bc_uSunVisible = gl.getUniformLocation(this.bloomCompositeProgram, "u_sunVisible");
             this.bc_uAspect = gl.getUniformLocation(this.bloomCompositeProgram, "u_aspect");
@@ -3194,9 +3538,10 @@ class Renderer3d extends Initializable {
         this.bloomFboReady = okA && okB && okO;
     }
 
-    _renderBloomPass(targetFbo) {
+    _renderBloomPass(targetFbo, sourceColorTex, applyFusedSsao = false) {
         const gl = this.gl;
         if (!gl || !this.bloomFboReady || !this.bloomBrightProgram || !this.bloomBlurProgram || !this.bloomCompositeProgram) return;
+        const srcTex = sourceColorTex || this.postColorTex;
 
         const W = this.canvas.width;
         const H = this.canvas.height;
@@ -3207,12 +3552,12 @@ class Renderer3d extends Initializable {
         gl.disable(gl.BLEND);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.fsQuadVbo);
 
-        // 1. Bright-pass + 1/4-res downsample (postColorTex -> bloomFboA)
+        // 1. Bright-pass + 1/4-res downsample (srcTex -> bloomFboA)
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFboA);
         gl.viewport(0, 0, bw, bh);
         gl.useProgram(this.bloomBrightProgram);
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.postColorTex);
+        gl.bindTexture(gl.TEXTURE_2D, srcTex);
         gl.uniform1i(this.bb_uColorTex, 0);
         gl.uniform2f(this.bb_uTexelSize, 1.0 / Math.max(1, W), 1.0 / Math.max(1, H));
         gl.enableVertexAttribArray(this.bb_aPos);
@@ -3273,12 +3618,12 @@ class Renderer3d extends Initializable {
             }
         }
 
-        // 4. Composite (postColorTex + bloomTexA + Sun Glare + Tone Mapping -> targetFbo)
+        // 4. Composite (srcTex + bloomTexA + Sun Glare + Tone Mapping -> targetFbo)
         gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo || null);
         gl.viewport(0, 0, W, H);
         gl.useProgram(this.bloomCompositeProgram);
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.postColorTex);
+        gl.bindTexture(gl.TEXTURE_2D, srcTex);
         gl.uniform1i(this.bc_uSceneTex, 0);
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, this.bloomTexA);
@@ -3286,6 +3631,12 @@ class Renderer3d extends Initializable {
         gl.activeTexture(gl.TEXTURE2);
         gl.bindTexture(gl.TEXTURE_2D, this.sceneDepthTex);
         gl.uniform1i(this.bc_uDepthTex, 2);
+        const fusedAoTex = this.ssaoFinalTex || this.ssaoBlurTex;
+        const doFusedAo = !!(applyFusedSsao && fusedAoTex);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, doFusedAo ? fusedAoTex : (this.ssaoDummyTex || null));
+        if (this.bc_uSsaoTex !== null) gl.uniform1i(this.bc_uSsaoTex, 3);
+        if (this.bc_uApplySsao !== null) gl.uniform1i(this.bc_uApplySsao, doFusedAo ? 1 : 0);
         gl.uniform2f(this.bc_uSunScreenPos, sunU, sunV);
         gl.uniform1f(this.bc_uSunVisible, sunVis);
         gl.uniform1f(this.bc_uAspect, W / Math.max(1, H));
@@ -3294,7 +3645,7 @@ class Renderer3d extends Initializable {
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         gl.disableVertexAttribArray(this.bc_aPos);
 
-        for (let u = 0; u < 3; u++) {
+        for (let u = 0; u < 4; u++) {
             gl.activeTexture(gl.TEXTURE0 + u);
             gl.bindTexture(gl.TEXTURE_2D, null);
         }

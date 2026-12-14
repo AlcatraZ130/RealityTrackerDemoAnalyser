@@ -1420,10 +1420,16 @@
                 st.lastEvalTime = curTimeSec;
                 st.lastEvalStance = stance;
                 st.lastEvalGrip = gripName;
+                return {
+                    slot,
+                    weaponMat: st.cachedWeapMat,
+                    headLocal
+                };
             }
+            st.cachedWeapMat.set(this._frameWeaponMat);
             return {
                 slot,
-                weaponMat: new Float32Array(this._frameWeaponMat),
+                weaponMat: st.cachedWeapMat,
                 headLocal
             };
         }

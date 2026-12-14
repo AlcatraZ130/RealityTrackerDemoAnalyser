@@ -46,33 +46,43 @@ class Hud3d extends Initializable {
     worldToScreen(worldX, worldY, worldZ) {
         if (typeof renderer3d === "undefined" || !renderer3d.initialized || !this.canvas) return null;
 
-        const vMat = renderer3d.getCurrentViewMatrix();
-        const pMat = renderer3d.getCurrentProjectionMatrix();
+        // Fast scalar projection against renderer3d's per-frame cached ViewProj matrix (zero mat4/vec4 allocations!)
+        const vp = renderer3d._frameViewProjMat;
+        let clipX, clipY, clipW;
+        if (vp) {
+            const tx = worldX;
+            const ty = worldY;
+            const tz = -worldZ;
+            clipW = vp[3] * tx + vp[7] * ty + vp[11] * tz + vp[15];
+            if (clipW <= 0.05) return null;
+            clipX = vp[0] * tx + vp[4] * ty + vp[8] * tz + vp[12];
+            clipY = vp[1] * tx + vp[5] * ty + vp[9] * tz + vp[13];
+        } else {
+            const vMat = renderer3d.getCurrentViewMatrix();
+            const pMat = renderer3d.getCurrentProjectionMatrix();
+            if (!this._scratchV4) this._scratchV4 = vec4.create();
+            vec4.set(this._scratchV4, worldX, worldY, -worldZ, 1.0);
+            vec4.transformMat4(this._scratchV4, this._scratchV4, vMat);
+            vec4.transformMat4(this._scratchV4, this._scratchV4, pMat);
+            clipW = this._scratchV4[3];
+            if (clipW <= 0.05) return null;
+            clipX = this._scratchV4[0];
+            clipY = this._scratchV4[1];
+        }
 
-        // Project coordinate into Clip Space (Z is inverted in WebGL rendering space)
-        const v = vec4.fromValues(worldX, worldY, -worldZ, 1.0);
-        vec4.transformMat4(v, v, vMat);
-        vec4.transformMat4(v, v, pMat);
-
-        // Discard points behind camera near plane
-        if (v[3] <= 0.05) return null;
-
-        // Normalized Device Coordinates (NDC) [-1, 1]
-        const ndcX = v[0] / v[3];
-        const ndcY = v[1] / v[3];
+        const invW = 1.0 / clipW;
+        const ndcX = clipX * invW;
+        const ndcY = clipY * invW;
 
         // Frustum bounds culling (with margin for icons/bars)
         if (ndcX < -1.3 || ndcX > 1.3 || ndcY < -1.3 || ndcY > 1.3) return null;
 
         const w = this.canvas.width;
         const h = this.canvas.height;
-        const screenX = (ndcX * 0.5 + 0.5) * w;
-        const screenY = (-ndcY * 0.5 + 0.5) * h;
-
         return {
-            x: screenX,
-            y: screenY,
-            dist: v[3] // Distance from camera in meters
+            x: (ndcX * 0.5 + 0.5) * w,
+            y: (-ndcY * 0.5 + 0.5) * h,
+            dist: clipW
         };
     }
 
@@ -99,9 +109,24 @@ class Hud3d extends Initializable {
         }
 
         const ctx = this.ctx;
+        const hasPlayers = (typeof AllPlayers !== "undefined" && AllPlayers && Object.keys(AllPlayers).length > 0);
+        const hasVehs = (typeof AllVehicles !== "undefined" && AllVehicles && Object.keys(AllVehicles).length > 0);
+        const hasFobs = (typeof AllFobs !== "undefined" && AllFobs && Object.keys(AllFobs).length > 0);
+        const hasFlags = (typeof AllFlags !== "undefined" && AllFlags && Object.keys(AllFlags).length > 0);
+        const fpvActiveQuick = (typeof renderer3d !== "undefined" && typeof renderer3d.isFirstPersonActive === "function" && renderer3d.isFirstPersonActive());
+        if (!hasPlayers && !hasVehs && !hasFobs && !hasFlags && !fpvActiveQuick) {
+            if (!this._isCanvasClean) {
+                ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+                this._isCanvasClean = true;
+            }
+            this.hitboxes.length = 0;
+            this.hudHitboxes.length = 0;
+            return;
+        }
+        this._isCanvasClean = false;
         ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-        this.hitboxes = [];
-        this.hudHitboxes = [];
+        this.hitboxes.length = 0;
+        this.hudHitboxes.length = 0;
 
         const fpvState = (typeof renderer3d !== "undefined" && typeof renderer3d.getActive1PVState === "function")
             ? renderer3d.getActive1PVState()

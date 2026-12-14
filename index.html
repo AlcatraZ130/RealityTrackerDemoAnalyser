@@ -76,7 +76,7 @@
 	<script src="js/3d/lines3d.js?v=12.1_topdown_no_occ"></script>
 	<script src="js/3d/smoke3d.js?v=2.4_rooftop_dust"></script>
 	<script src="js/3d/weather3d.js?v=1.2_demo_sync"></script>
-	<script src="js/3d/renderer3d.js?v=10.1_adaptive_znear"></script>
+	<script src="js/3d/renderer3d.js?v=10.3_perf_opt"></script>
 	<script src="js/3d/hud3d.js?v=5.5_perf_cache"></script>
 	<script src="js/debug_lab.js?v=2.9_en"></script>
 	<script src="js/rts/rts_state.js?v=2.0_dod_db"></script>
@@ -471,9 +471,18 @@
 
 						<div id="lblSec3DLighting" class="hud-section-title">Lighting &amp; Shadows</div>
 						<label class="hud-option-row" title="Real-time directional sun shadows aligned with each map's sun direction."><input type="checkbox" id="options_3dShadows" onclick="checkboxClicked(this)"><span class="hud-opt-label">Dynamic Shadows</span></label>
-						<label class="hud-option-row" title="Combines baked building Vertex AO with real-time screen-space ambient occlusion (SSAO) for crisp contact shadows."><input type="checkbox" id="options_3dAoSsao" onclick="checkboxClicked(this)"><span class="hud-opt-label">Ambient Occlusion</span></label>
+						<div class="hud-option-between" style="gap: 8px; padding: 3px 0 1px 0;" id="rowAoMode" title="Ambient Occlusion technique (excluded from trees/foliage). Ordered from highest performance to highest accuracy.">
+							<span id="lblAoModeTitle" class="hud-opt-label" style="font-size: 11.5px;">Ambient Occlusion</span>
+							<select id="options_3dAoMode" onchange="set3dAoMode(this.value); this.blur();" style="background: rgba(16, 26, 25, 0.92); color: #e2e8e7; border: 1px solid #3c5452; border-radius: 3px; font-size: 10.5px; padding: 1px 4px; cursor: pointer;">
+								<option value="0">Off</option>
+								<option value="1">Vertex AO</option>
+								<option value="2">SSAO</option>
+								<option value="3">HBAO</option>
+								<option value="4" selected>GTAO</option>
+							</select>
+						</div>
 						<div id="depSsaoQualityGroup" class="hud-dep-branch">
-							<div class="hud-option-between" style="gap: 8px; padding: 2px 0;" id="rowSsaoQuality" title="Controls SSAO resolution and sample count. Full-res Balanced/High gives much sharper contact shadows.">
+							<div class="hud-option-between" style="gap: 8px; padding: 2px 0;" id="rowSsaoQuality" title="Unified quality slider for the selected screen-space AO technique (SSAO / HBAO / GTAO).">
 								<span id="lblSsaoQualTitle" class="hud-opt-label" style="font-size: 11.5px;">AO Quality</span>
 								<div style="display: flex; align-items: center; gap: 6px;">
 									<input id="options_3dSsaoQuality" type="range" min="0" max="3" step="1" value="1" style="width: 60px; cursor: pointer;" oninput="setSsaoQuality(this.value)">

@@ -79,7 +79,7 @@ class BuildingHeightmap {
         this.initialized          = false;
         this.obbs                 = [];
         this.spatialGrid          = new Map();
-        this.spatialCellSize      = 2;
+        this.spatialCellSize      = 16;
         this.grid                 = null;
         this._meta                = null;
         this.templateOverrides    = {};
@@ -699,7 +699,7 @@ class BuildingHeightmap {
         const r0 = Math.floor((obb.z - maxR) / sCell), r1 = Math.floor((obb.z + maxR) / sCell);
         for (let r = r0; r <= r1; r++)
             for (let c = c0; c <= c1; c++) {
-                const key = c + "," + r;
+                const key = ((c & 0xFFFF) << 16) | (r & 0xFFFF);
                 let list = this.spatialGrid.get(key);
                 if (!list) { list = []; this.spatialGrid.set(key, list); }
                 list.push(obb);
@@ -1350,7 +1350,7 @@ class BuildingHeightmap {
         let closestHit = null;
 
         for (let step = 0; step < 4000; step++) {
-            const list = this.spatialGrid.get(curC + "," + curR);
+            const list = this.spatialGrid.get(((curC & 0xFFFF) << 16) | (curR & 0xFFFF));
             if (list) {
                 for (let i = 0; i < list.length; i++) {
                     const obb = list[i];
@@ -1475,8 +1475,8 @@ class BuildingHeightmap {
         if (!this.initialized || !this.spatialGrid || this.spatialGrid.size === 0) {
             return terrainH;
         }
-        const sCell = this.spatialCellSize || 2;
-        const list = this.spatialGrid.get(Math.floor(x / sCell) + "," + Math.floor(z / sCell));
+        const sCell = this.spatialCellSize || 16;
+        const list = this.spatialGrid.get(((Math.floor(x / sCell) & 0xFFFF) << 16) | (Math.floor(z / sCell) & 0xFFFF));
         if (!list || list.length === 0) return terrainH;
 
         let bestY = terrainH;
@@ -1706,7 +1706,7 @@ class BuildingHeightmap {
         const latX = Math.cos(gameRad);
         const latZ = -Math.sin(gameRad);
 
-        const sCell = this.spatialCellSize || 2;
+        const sCell = this.spatialCellSize || 16;
         const c0 = Math.floor(rawX / sCell);
         const r0 = Math.floor(rawZ / sCell);
 
@@ -1716,7 +1716,7 @@ class BuildingHeightmap {
         const colStamp = (this._colStamp = ((this._colStamp || 0) + 1) | 0);
         for (let dc = -1; dc <= 1; dc++) {
             for (let dr = -1; dr <= 1; dr++) {
-                const list = this.spatialGrid.get((c0 + dc) + "," + (r0 + dr));
+                const list = this.spatialGrid.get((((c0 + dc) & 0xFFFF) << 16) | ((r0 + dr) & 0xFFFF));
                 if (!list) continue;
                 for (let i = 0; i < list.length; i++) {
                     const obb = list[i];

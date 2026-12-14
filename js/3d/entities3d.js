@@ -200,24 +200,11 @@ class Entities3dRenderer extends Initializable {
                 float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
                 float ca = cos(ang), sa = sin(ang);
                 mat2 rot = mat2(ca, -sa, sa, ca);
-                const float rad = 1.5 / 2048.0;
-                const vec2 POISSON[9] = vec2[9](
-                    vec2( 0.000,  0.000),
-                    vec2( 0.520,  0.210),
-                    vec2(-0.460,  0.340),
-                    vec2( 0.180, -0.580),
-                    vec2(-0.290, -0.490),
-                    vec2( 0.890, -0.350),
-                    vec2(-0.850, -0.220),
-                    vec2( 0.340,  0.880),
-                    vec2(-0.410,  0.840)
-                );
-                float s = 0.0;
-                for (int i = 0; i < 9; i++) {
-                    vec2 off = (rot * POISSON[i]) * rad;
-                    s += texture(uShadowMap, vec3(proj.xy + off, zRef));
-                }
-                s *= (1.0 / 9.0);
+                const float rad = 1.45 / 2048.0;
+                float s = texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.86,  0.25)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.65,  0.62)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.20, -0.88)) * rad, zRef));
+                s *= 0.3333333;
                 return mix(1.0, s, edgeFade);
             }
 
@@ -1786,6 +1773,7 @@ class Entities3dRenderer extends Initializable {
         this._allowShadowThisDraw = true;
         this._shadowCasters = [];
         this._afterburnerQueue = [];
+        this._casterMatCursor = 0;
 
         // Bind per-frame sun direction & shadow map once on unit 5
         const sunDir = (typeof renderer3d.getMapSunDirection === "function") ? renderer3d.getMapSunDirection() : [0.4508, 0.8515, -0.3005];
@@ -1808,11 +1796,20 @@ class Entities3dRenderer extends Initializable {
         this._cullCamMapZ = -cam[2];
         this._cullNowMs = nowMs;
         this._cullFrameId = (this._cullFrameId || 0) + 1;
+        this._bldgLosBudget = 6;
 
         if (typeof window !== "undefined" && window.soldierAnimator) {
             window.soldierAnimator.beginFrame(gl);
         }
         gl.useProgram(this.program);
+        this._activeProg = this.program;
+        this._activeTex0 = null;
+        this._activeUseTex = -1;
+        this._activeUseSkinning = 0;
+        this._vpUploadedFrame = this._cullFrameId;
+        gl.uniformMatrix4fv(this.uViewMatrix, false, renderer3d.getCurrentViewMatrix());
+        gl.uniformMatrix4fv(this.uProjectionMatrix, false, renderer3d.getCurrentProjectionMatrix());
+        if (this.uEntityTex !== null) gl.uniform1i(this.uEntityTex, 0);
         if (this.uSunDir !== null) gl.uniform3f(this.uSunDir, sunDir[0], sunDir[1], sunDir[2]);
         if (this.uCameraPos !== null) gl.uniform3f(this.uCameraPos, cam[0], cam[1], cam[2]);
         if (this.uUsePrReflections !== null) gl.uniform1i(this.uUsePrReflections, usePrRefl);
@@ -2116,9 +2113,9 @@ class Entities3dRenderer extends Initializable {
                     const bhKey = buildingHeightmap._mapKey || "";
                     const sc = p._supCache;
                     if (sc && sc.mapKey === bhKey &&
-                        Math.abs(posX - sc.x) < 0.025 &&
-                        Math.abs(posY - sc.y) < 0.025 &&
-                        Math.abs(posZ - sc.z) < 0.025) {
+                        Math.abs(posX - sc.x) < 0.12 &&
+                        Math.abs(posY - sc.y) < 0.12 &&
+                        Math.abs(posZ - sc.z) < 0.12) {
                         supportY = sc.val;
                     } else {
                         supportY = buildingHeightmap.getSupportSurfaceY(posX, posY, posZ, terrainH);
@@ -2244,10 +2241,10 @@ class Entities3dRenderer extends Initializable {
                     const bhKey = buildingHeightmap._mapKey || "";
                     const wc = p._wallCache;
                     if (wc && wc.mapKey === bhKey && wc.stance === stance &&
-                        Math.abs(posX - wc.x) < 0.025 &&
-                        Math.abs(floorY - wc.y) < 0.025 &&
-                        Math.abs(posZ - wc.z) < 0.025 &&
-                        Math.abs(rotDeg - wc.rot) < 2.0) {
+                        Math.abs(posX - wc.x) < 0.12 &&
+                        Math.abs(floorY - wc.y) < 0.12 &&
+                        Math.abs(posZ - wc.z) < 0.12 &&
+                        Math.abs(rotDeg - wc.rot) < 6.0) {
                         colX = wc.rx;
                         colZ = wc.rz;
                     } else {
@@ -2358,7 +2355,7 @@ class Entities3dRenderer extends Initializable {
                 // Re-sample supporting surface only if collision shifted XZ noticeably (otherwise reuse initial supportY!)
                 const shiftedSq = (finalX - s.rawX) * (finalX - s.rawX) + (finalZ - s.rawZ) * (finalZ - s.rawZ);
                 let finalTerrainH, finalSupportY;
-                if (shiftedSq > 0.0009) {
+                if (shiftedSq > 0.0225) {
                     finalTerrainH = hasHm ? heightmap.getHeightFromCoords(finalX, finalZ) : 0;
                     finalSupportY = hasSupportSolver
                         ? buildingHeightmap.getSupportSurfaceY(finalX, s.rawY, finalZ, finalTerrainH)
@@ -2384,8 +2381,8 @@ class Entities3dRenderer extends Initializable {
                 s.finalFloorY = finalFloorY;
                 s.camDist = Math.hypot(finalX - (this._cullCamMapX || 0), (finalFloorY + 1.0) - (this._cullCamMapY || 0), finalZ - (this._cullCamMapZ || 0));
                 s.effDist = s.camDist / (this._cullZoomScale || 1.0);
-                // Zoom-aware Model LOD: full animated modular soldier up to 115m effective distance (zooming with V restores full detail!)
-                s.useLowPolyLod = (!s.isSelected && !s.isFpvPlayer && s.effDist > 115.0);
+                // Zoom-aware Model LOD: full animated modular soldier up to 85m effective distance (zooming with V restores full detail!)
+                s.useLowPolyLod = (!s.isSelected && !s.isFpvPlayer && s.effDist > 85.0);
                 s.preEvalRes = null;
 
                 if (!s.useLowPolyLod && animatorBatch) {
@@ -2407,6 +2404,7 @@ class Entities3dRenderer extends Initializable {
             }
 
             // Step 3B: Render all visible live soldiers (using pre-evaluated bone slots or low-poly distant LOD!)
+            if (!this._scratchSoldierMat4) this._scratchSoldierMat4 = mat4.create();
             for (let i = 0; i < nLive; i++) {
                 const s = liveOnFoot[i];
                 const p = s.p;
@@ -2417,7 +2415,8 @@ class Entities3dRenderer extends Initializable {
                 // Only cast shadows for close soldiers (< 55m) — cuts distant shadow-pass draw calls to zero!
                 this._allowShadowThisDraw = (s.camDist < 55.0);
 
-                const modMatrix = mat4.create();
+                const modMatrix = this._scratchSoldierMat4;
+                mat4.identity(modMatrix);
                 mat4.translate(modMatrix, modMatrix, [finalX, finalFloorY, -finalZ]);
                 mat4.rotateY(modMatrix, modMatrix, -(s.rotDeg * Math.PI / 180));
 
@@ -2810,16 +2809,18 @@ class Entities3dRenderer extends Initializable {
             }
         }
 
-        // 4. Building / house occlusion (skip in steep overhead / Top-Down views where almost no soldier is wall-occluded)
+        // 4. Building / house occlusion: ONLY for close/mid modular soldiers (20m..85m) and budgeted per frame!
+        // Distant low-poly entities (>85m) are rejected by hardware Early-Z in microseconds — CPU raycasting through cities wastes 8-40ms!
         const isSteepOverhead = (typeof renderer3d !== "undefined" && renderer3d && (renderer3d.isTopDown || (renderer3d.cameraPitch != null && renderer3d.cameraPitch < -48.0)));
-        if (!isSteepOverhead && distSq > 400.0 && typeof buildingHeightmap !== "undefined" && buildingHeightmap && buildingHeightmap.initialized && typeof buildingHeightmap.hasBuildingLOS === "function") {
+        if (!isSteepOverhead && distSq > 400.0 && distSq < 7225.0 && typeof buildingHeightmap !== "undefined" && buildingHeightmap && buildingHeightmap.initialized && typeof buildingHeightmap.hasBuildingLOS === "function") {
             const nowMs = this._cullNowMs || 0;
             const c = ent._bldgOccCache;
             const needRefresh = !c ||
-                (nowMs - c.t > 110.0) ||
-                Math.abs(camX - c.cx) + Math.abs(camZ - c.cz) > 2.2 ||
-                Math.abs(wx - c.ex) + Math.abs(wz - c.ez) > 1.8;
-            if (needRefresh) {
+                (nowMs - c.t > 240.0) ||
+                Math.abs(camX - c.cx) + Math.abs(camZ - c.cz) > 6.0 ||
+                Math.abs(wx - c.ex) + Math.abs(wz - c.ez) > 3.0;
+            if (needRefresh && (this._bldgLosBudget || 0) > 0) {
+                this._bldgLosBudget--;
                 const chestOk = buildingHeightmap.hasBuildingLOS(camX, camY, camZ, wx, wy + 1.15, wz, 0.0);
                 const headOk = chestOk || buildingHeightmap.hasBuildingLOS(camX, camY, camZ, wx, wy + 1.95, wz, 0.0);
                 ent._bldgOccCache = { t: nowMs, cx: camX, cz: camZ, ex: wx, ez: wz, occ: !headOk };
@@ -3773,9 +3774,35 @@ class Entities3dRenderer extends Initializable {
         return true;
     }
 
+    _allocCasterMatCopy(srcMat) {
+        if (!this._casterMatPool) {
+            this._casterMatPool = new Float32Array(512 * 16);
+            this._casterMatViews = new Array(512);
+            for (let i = 0; i < 512; i++) {
+                this._casterMatViews[i] = this._casterMatPool.subarray(i * 16, i * 16 + 16);
+            }
+        }
+        const idx = this._casterMatCursor || 0;
+        if (idx >= this._casterMatViews.length) {
+            const out = new Float32Array(16);
+            out.set(srcMat);
+            return out;
+        }
+        this._casterMatCursor = idx + 1;
+        const view = this._casterMatViews[idx];
+        view.set(srcMat);
+        return view;
+    }
+
     renderSkinnedMesh(gpuMesh, boneSlot, modelMatrix, viewMatrix, projectionMatrix, teamColor, isSelected, allowTexture, allowXray, skipColorPass, overrideGlTexture) {
         const gl = renderer3d.gl;
         if (!gl || !gpuMesh || !gpuMesh.vertexBuffer || !gpuMesh.indexBuffer || boneSlot < 0) return;
+
+        // Copy modelMatrix into flat pre-allocated pool so _scratchSoldierMat4 reuse NEVER aliases shadows/X-Ray!
+        let cachedMat = null;
+        if (!this._inXrayPass && ((this._shadowCasters && this._allowShadowThisDraw !== false) || (allowXray && this._xrayQueue))) {
+            cachedMat = this._allocCasterMatCopy(modelMatrix);
+        }
 
         // Record skinned soldier for next shadow pass ONLY when close (<55m) — eliminates distant shadow-pass bottleneck!
         if (!this._inXrayPass && this._shadowCasters && this._allowShadowThisDraw !== false) {
@@ -3787,7 +3814,7 @@ class Entities3dRenderer extends Initializable {
                 iBuf: gpuMesh.indexBuffer,
                 iCount: gpuMesh.indexCount,
                 indexType: gpuMesh.indexType || gl.UNSIGNED_SHORT,
-                modelMatrix: modelMatrix
+                modelMatrix: cachedMat
             });
         }
 
@@ -3797,7 +3824,7 @@ class Entities3dRenderer extends Initializable {
                 isSkinned: true,
                 boneSlot: boneSlot,
                 mesh: gpuMesh,
-                modelMatrix: modelMatrix,
+                modelMatrix: cachedMat,
                 teamColor: teamColor,
                 isSelected: isSelected
             });
@@ -3808,15 +3835,16 @@ class Entities3dRenderer extends Initializable {
         const wantTex = allowTexture && ((typeof window !== "undefined" && window._cowMode && overrideGlTexture) || (typeof options_FactionTextures !== "undefined" ? options_FactionTextures : false));
         const boundTex = wantTex ? overrideGlTexture : null;
 
-        gl.useProgram(this.program);
-        if (this.uUseSkinning !== null) gl.uniform1i(this.uUseSkinning, 1);
+        if (this._activeProg !== this.program) {
+            gl.useProgram(this.program);
+            this._activeProg = this.program;
+        }
+        if (this.uUseSkinning !== null && this._activeUseSkinning !== 1) {
+            gl.uniform1i(this.uUseSkinning, 1);
+            this._activeUseSkinning = 1;
+        }
         if (this.uBoneSlot !== null) gl.uniform1i(this.uBoneSlot, boneSlot);
         if (this.uSkinScales !== null) gl.uniform2f(this.uSkinScales, gpuMesh.posScale, gpuMesh.uvScale);
-
-        if (window.soldierAnimator && window.soldierAnimator.boneTex) {
-            gl.activeTexture(gl.TEXTURE3);
-            gl.bindTexture(gl.TEXTURE_2D, window.soldierAnimator.boneTex);
-        }
 
         gl.bindBuffer(gl.ARRAY_BUFFER, gpuMesh.vertexBuffer);
         gl.vertexAttribPointer(this.aVertexPosition, 3, gl.SHORT, false, 28, 0);
@@ -3838,17 +3866,25 @@ class Entities3dRenderer extends Initializable {
         if (boundTex && this.aVertexUV >= 0) {
             gl.vertexAttribPointer(this.aVertexUV, 2, gl.SHORT, false, 28, 20);
             gl.enableVertexAttribArray(this.aVertexUV);
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, boundTex);
-            if (this.uEntityTex !== null) gl.uniform1i(this.uEntityTex, 0);
-            if (this.uUseTexture !== null) gl.uniform1i(this.uUseTexture, 1);
+            if (this._activeTex0 !== boundTex) {
+                gl.activeTexture(gl.TEXTURE0);
+                gl.bindTexture(gl.TEXTURE_2D, boundTex);
+                this._activeTex0 = boundTex;
+            }
+            if (this.uUseTexture !== null && this._activeUseTex !== 1) {
+                gl.uniform1i(this.uUseTexture, 1);
+                this._activeUseTex = 1;
+            }
             if (this.uUvScroll !== null) gl.uniform4f(this.uUvScroll, 0.0, 0.0, 1.0, 0.0);
         } else {
             if (this.aVertexUV >= 0) {
                 gl.disableVertexAttribArray(this.aVertexUV);
                 gl.vertexAttrib2f(this.aVertexUV, 0.0, 0.0);
             }
-            if (this.uUseTexture !== null) gl.uniform1i(this.uUseTexture, 0);
+            if (this.uUseTexture !== null && this._activeUseTex !== 0) {
+                gl.uniform1i(this.uUseTexture, 0);
+                this._activeUseTex = 0;
+            }
             if (this.uUvScroll !== null) gl.uniform4f(this.uUvScroll, 0.0, 0.0, 1.0, 0.0);
         }
 
@@ -3858,8 +3894,10 @@ class Entities3dRenderer extends Initializable {
         }
 
         gl.uniformMatrix4fv(this.uModelMatrix, false, modelMatrix);
-        gl.uniformMatrix4fv(this.uViewMatrix, false, viewMatrix);
-        gl.uniformMatrix4fv(this.uProjectionMatrix, false, projectionMatrix);
+        if (this._vpUploadedFrame !== this._cullFrameId) {
+            gl.uniformMatrix4fv(this.uViewMatrix, false, viewMatrix);
+            gl.uniformMatrix4fv(this.uProjectionMatrix, false, projectionMatrix);
+        }
         gl.uniform3fv(this.uTeamColor, teamColor);
         if (this.uIsSelected) gl.uniform1f(this.uIsSelected, isSelected ? 1.0 : 0.0);
         if (isSelected) this.hasSelection = true;
@@ -3872,7 +3910,10 @@ class Entities3dRenderer extends Initializable {
         if (this.aNorm1 >= 0) gl.disableVertexAttribArray(this.aNorm1);
         if (this.aBoneData >= 0) gl.disableVertexAttribArray(this.aBoneData);
         if (this.aVertexUV >= 0) gl.disableVertexAttribArray(this.aVertexUV);
-        if (this.uUseSkinning !== null) gl.uniform1i(this.uUseSkinning, 0);
+        if (this.uUseSkinning !== null) {
+            gl.uniform1i(this.uUseSkinning, 0);
+            this._activeUseSkinning = 0;
+        }
     }
 
     getVehicleTurretRelYawRad(v, vehRotDeg) {
@@ -4112,7 +4153,14 @@ class Entities3dRenderer extends Initializable {
         if (skipColorPass) return;
 
         // 1. Main Model Pass (Render solid team color or lazy-loaded authentic faction/vehicle texture)
-        gl.useProgram(this.program);
+        if (this._activeProg !== this.program) {
+            gl.useProgram(this.program);
+            this._activeProg = this.program;
+        }
+        if (this.uUseSkinning !== null && this._activeUseSkinning !== 0) {
+            gl.uniform1i(this.uUseSkinning, 0);
+            this._activeUseSkinning = 0;
+        }
 
         gl.bindBuffer(gl.ARRAY_BUFFER, activeVBuf);
         gl.vertexAttribPointer(this.aVertexPosition, 3, gl.FLOAT, false, 24, 0);
@@ -4126,10 +4174,15 @@ class Entities3dRenderer extends Initializable {
             gl.vertexAttribPointer(this.aVertexUV, 2, gl.FLOAT, false, 8, 0);
             gl.enableVertexAttribArray(this.aVertexUV);
 
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, boundTex);
-            if (this.uEntityTex !== null) gl.uniform1i(this.uEntityTex, 0);
-            if (this.uUseTexture !== null) gl.uniform1i(this.uUseTexture, 1);
+            if (this._activeTex0 !== boundTex) {
+                gl.activeTexture(gl.TEXTURE0);
+                gl.bindTexture(gl.TEXTURE_2D, boundTex);
+                this._activeTex0 = boundTex;
+            }
+            if (this.uUseTexture !== null && this._activeUseTex !== 1) {
+                gl.uniform1i(this.uUseTexture, 1);
+                this._activeUseTex = 1;
+            }
             if (this.uUvScroll !== null) {
                 const sc = this._activeUvScroll;
                 if (sc) gl.uniform4f(this.uUvScroll, sc[0], sc[1], sc[2], sc[3]);
@@ -4140,13 +4193,18 @@ class Entities3dRenderer extends Initializable {
                 gl.disableVertexAttribArray(this.aVertexUV);
                 gl.vertexAttrib2f(this.aVertexUV, 0.0, 0.0);
             }
-            if (this.uUseTexture !== null) gl.uniform1i(this.uUseTexture, 0);
+            if (this.uUseTexture !== null && this._activeUseTex !== 0) {
+                gl.uniform1i(this.uUseTexture, 0);
+                this._activeUseTex = 0;
+            }
             if (this.uUvScroll !== null) gl.uniform4f(this.uUvScroll, 0.0, 0.0, 1.0, 0.0);
         }
 
         gl.uniformMatrix4fv(this.uModelMatrix, false, modelMatrix);
-        gl.uniformMatrix4fv(this.uViewMatrix, false, viewMatrix);
-        gl.uniformMatrix4fv(this.uProjectionMatrix, false, projectionMatrix);
+        if (this._vpUploadedFrame !== this._cullFrameId) {
+            gl.uniformMatrix4fv(this.uViewMatrix, false, viewMatrix);
+            gl.uniformMatrix4fv(this.uProjectionMatrix, false, projectionMatrix);
+        }
         gl.uniform3fv(this.uTeamColor, teamColor);
         if (this.uIsSelected) {
             gl.uniform1f(this.uIsSelected, isSelected ? 1.0 : 0.0);
@@ -4166,6 +4224,7 @@ class Entities3dRenderer extends Initializable {
         const useMrtMask = (typeof renderer3d !== "undefined" && renderer3d.selectionFboReady);
         if (isSelected && !useMrtMask && this.outlineProgram) {
             gl.useProgram(this.outlineProgram);
+            this._activeProg = this.outlineProgram;
 
             gl.enable(gl.CULL_FACE);
             gl.cullFace(gl.FRONT);

@@ -105,19 +105,22 @@ class Roads3dRenderer extends Initializable {
                 float ang = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
                 float ca = cos(ang), sa = sin(ang);
                 mat2 rot = mat2(ca, -sa, sa, ca);
-                const float rad = 1.55 / 2048.0;
-                float s = texture(uShadowMap, vec3(proj.xy, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.85217,  0.32419)) * rad, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.82292,  0.38165)) * rad, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.28898, -0.86354)) * rad, zRef));
-                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.34467, -0.80801)) * rad, zRef));
-                s *= 0.2;
+                const float rad = 1.45 / 2048.0;
+                float s = texture(uShadowMap, vec3(proj.xy + (rot * vec2( 0.86,  0.25)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.65,  0.62)) * rad, zRef));
+                s += texture(uShadowMap, vec3(proj.xy + (rot * vec2(-0.20, -0.88)) * rad, zRef));
+                s *= 0.3333333;
                 return mix(1.0, s, edgeFade);
             }
 
             void main() {
+                // Early distance fade check BEFORE detail/reflection/shadow work
+                float dist = distance(vWorldPos, uCameraPos);
+                float distFade = 1.0 - smoothstep(900.0, 1750.0, dist);
+                if (distFade <= 0.01) discard;
+
                 vec4 d0 = texture(uDetailMap0, vUv0);
-                float alpha = d0.a * clamp(vAlpha, 0.0, 1.0);
+                float alpha = d0.a * clamp(vAlpha, 0.0, 1.0) * distFade;
                 if (alpha <= 0.015) discard;
 
                 // Exact PR RoadCompiled.fx blending: lerp(Detail1(uv1 * 0.1), Detail0(uv0), _TexBlendFactor)
@@ -130,7 +133,7 @@ class Roads3dRenderer extends Initializable {
                 // Match map lighting (day / dusk / night)
                 rgb *= uLightTint;
 
-                if (uUsePrReflections == 1) {
+                if (uUsePrReflections == 1 && dist < 280.0) {
                     vec3 V = normalize(uCameraPos - vWorldPos);
                     vec3 sunDir = normalize(uSunDir);
                     vec3 H = normalize(sunDir + V);
@@ -139,16 +142,10 @@ class Roads3dRenderer extends Initializable {
                     rgb += vec3(0.95, 0.92, 0.86) * (spec * 0.10) + vec3(0.55, 0.65, 0.78) * (fres * 0.06);
                 }
 
-                if (uUseShadows == 1) {
+                if (uUseShadows == 1 && dist < 220.0) {
                     float sh = sampleRoadShadow(vWorldPos);
                     rgb *= mix(0.62, 1.0, sh);
                 }
-
-                // Smooth far-distance fade so roads blend cleanly into terrain horizon
-                float dist = distance(vWorldPos, uCameraPos);
-                float distFade = 1.0 - smoothstep(900.0, 1750.0, dist);
-                alpha *= distFade;
-                if (alpha <= 0.01) discard;
 
                 fragColor = vec4(clamp(rgb, 0.0, 1.0), alpha);
             }
@@ -396,7 +393,12 @@ class Roads3dRenderer extends Initializable {
                     }
                     if (!vis) continue;
                 }
-                // 2. 1:1 Fog-wall culling
+                // 2. 1:1 Fog-wall culling + Hard 1760m distance cull (matches FS 1750m fade-out 1:1 -> huge win on 4km maps with Fog OFF!)
+                const cdx = Math.max(0.0, Math.max(aabb[0] - cam[0], cam[0] - aabb[3]));
+                const cdy = Math.max(0.0, Math.max(aabb[1] - cam[1], cam[1] - aabb[4]));
+                const cdz = Math.max(0.0, Math.max(aabb[2] - cam[2], cam[2] - aabb[5]));
+                if (cdx * cdx + cdy * cdy + cdz * cdz > 1760.0 * 1760.0) continue;
+
                 if (fogCull) {
                     const fdx = Math.max(0.0, Math.max(aabb[0] - fo[0], fo[0] - aabb[3]));
                     const fdy = Math.max(0.0, Math.max(aabb[1] - fo[1], fo[1] - aabb[4]));

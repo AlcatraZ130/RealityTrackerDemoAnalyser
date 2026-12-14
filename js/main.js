@@ -55,8 +55,9 @@ var options_BushTextures = false
 var options_FactionTextures = false
 var options_PredictiveEquipment = true
 var options_3dShadows = false
-var options_3dAoSsao = false
-var options_3dSsaoQuality = 1 // 0=Fast (1/2 res), 1=Balanced (Full res, 12-tap), 2=High (Full res, 20-tap)
+var options_3dAoSsao = true
+var options_3dAoMode = 4 // 0=Off, 1=Vertex AO, 2=SSAO, 3=HBAO, 4=GTAO
+var options_3dSsaoQuality = 1 // 0=Fast, 1=Balanced, 2=High, 3=Ultra (unified slider for SSAO/HBAO/GTAO)
 var options_3dPrReflections = false // PR RaShaderBM specular + sky fresnel + terrain sun-slope relief
 var options_3dWind = false // PR RaShaderLeaf / Undergrowth vegetation wind sway
 var options_3dWeather = false // PR Rain.fx GPU-instanced weather particles (rain / snow / desert dust)
@@ -570,6 +571,25 @@ function checkboxClicked(Checkbox)
 	changeSetting(Checkbox.id, Checkbox.checked);
 }
 
+function set3dAoMode(val) {
+	const idx = Math.max(0, Math.min(4, parseInt(val, 10) || 0));
+	window.options_3dAoMode = idx;
+	window.options_3dAoSsao = (idx >= 2);
+	try {
+		if (typeof localStorage !== "undefined") {
+			localStorage.setItem("options_3dAoMode", JSON.stringify(idx));
+			localStorage.setItem("options_3dAoSsao", JSON.stringify(idx >= 2));
+		}
+	} catch (e) {}
+	const sel = document.getElementById("options_3dAoMode");
+	if (sel) {
+		if (String(sel.value) !== String(idx)) sel.value = String(idx);
+		sel.blur();
+	}
+	updateDependentHudOptions();
+	requestUpdate();
+}
+
 function set3dAntiAliasing(val) {
 	const idx = Math.max(0, Math.min(3, parseInt(val, 10) || 0));
 	window.options_3dAntiAliasing = idx;
@@ -826,7 +846,10 @@ function updateHudDependencies() {
 	if (lodFadeCb) lodFadeCb.disabled = !structTex;
 	updateLodDistanceLabel();
 
-	const ssaoOn = !!window.options_3dAoSsao;
+	const aoMode = (typeof window.options_3dAoMode !== "undefined") ? (parseInt(window.options_3dAoMode, 10) || 0) : (window.options_3dAoSsao ? 2 : 0);
+	const aoSel = document.getElementById("options_3dAoMode");
+	if (aoSel && String(aoSel.value) !== String(aoMode)) aoSel.value = String(aoMode);
+	const ssaoOn = (aoMode >= 2);
 	const depSsao = document.getElementById("depSsaoQualityGroup");
 	if (depSsao) depSsao.classList.toggle("is-disabled-dep", !ssaoOn);
 	const ssaoSlider = document.getElementById("options_3dSsaoQuality");
